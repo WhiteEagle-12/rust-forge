@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use forge::daemon::{execute_request, send_to_daemon, serve_daemon, Request};
+use forge::daemon::{execute_request, send_to_daemon, serve_daemon, Quality, Request};
 use forge::gpu::GpuEngine;
 use std::path::{Path, PathBuf};
 use std::process;
@@ -71,9 +71,12 @@ enum Cmd {
         model: PathBuf,
         #[arg(short, long)]
         out: Option<PathBuf>,
-        /// Target triangle budget (0 = keep full sparse dual contour mesh)
-        #[arg(long, default_value_t = 60000)]
-        tris: usize,
+        /// Exact triangle count (0 = keep the full mesh). Without it, --quality sets the count
+        #[arg(long)]
+        tris: Option<usize>,
+        /// Shape detail for how close the model is seen. Picks the triangle count from the model's size and shape
+        #[arg(long, value_enum, default_value_t = Quality::Prop)]
+        quality: Quality,
         /// Baked PBR texture resolution (2048 or 4096)
         #[arg(long, default_value_t = 2048)]
         tex: u32,
@@ -95,14 +98,21 @@ enum Cmd {
         /// Bind external PNG decal/heightmap slot (e.g. --decal 0=crest.png); repeat up to 4
         #[arg(long)]
         decal: Vec<String>,
+        /// Largest shape error in mm, in place of --quality. Forge uses as few triangles as this allows, up to --tris
+        #[arg(long, default_value_t = 0.0)]
+        max_error: f32,
     },
     /// Export clean mesh + PBR maps and save a rigging-ready Blender .blend file in one command
     Handoff {
         model: PathBuf,
         #[arg(short, long)]
         out: PathBuf,
-        #[arg(long, default_value_t = 60000)]
-        tris: usize,
+        /// Exact triangle count (0 = keep the full mesh). Without it, --quality sets the count
+        #[arg(long)]
+        tris: Option<usize>,
+        /// Shape detail for how close the model is seen. Picks the triangle count from the model's size and shape
+        #[arg(long, value_enum, default_value_t = Quality::Prop)]
+        quality: Quality,
         #[arg(long, default_value_t = 2048)]
         tex: u32,
         #[arg(long, default_value_t = 512)]
@@ -115,6 +125,9 @@ enum Cmd {
         quadriflow: usize,
         #[arg(long)]
         decal: Vec<String>,
+        /// Largest shape error in mm, in place of --quality. Forge uses as few triangles as this allows, up to --tris
+        #[arg(long, default_value_t = 0.0)]
+        max_error: f32,
     },
     /// Query exact surface coordinates, normals, distances and part IDs (~10 ms, zero guesswork!)
     Probe {
@@ -129,19 +142,26 @@ enum Cmd {
         #[arg(long, allow_hyphen_values = true)]
         point: Vec<String>,
     },
-    /// Alias for `game` (clean adaptive GLB export with default 80k tris / 4096 maps for studio quality)
+    /// Like `game`, with hero quality and 4096 maps
     Mesh {
         model: PathBuf,
         #[arg(short, long)]
         out: Option<PathBuf>,
-        #[arg(long, default_value_t = 80000)]
-        tris: usize,
+        /// Exact triangle count (0 = keep the full mesh). Without it, --quality sets the count
+        #[arg(long)]
+        tris: Option<usize>,
+        /// Shape detail for how close the model is seen. Picks the triangle count from the model's size and shape
+        #[arg(long, value_enum, default_value_t = Quality::Hero)]
+        quality: Quality,
         #[arg(long, default_value_t = 4096)]
         tex: u32,
         #[arg(long, default_value_t = 512)]
         res: usize,
         #[arg(long)]
         maps: bool,
+        /// Largest shape error in mm, in place of --quality. Forge uses as few triangles as this allows, up to --tris
+        #[arg(long, default_value_t = 0.0)]
+        max_error: f32,
     },
     /// Run the persistent GPU daemon in the foreground (normally auto-started)
     Daemon,
@@ -260,11 +280,12 @@ fn run() -> Result<()> {
             axis,
             offset,
         },
-        Cmd::Game { model, out, tris, tex, res, maps, split_angle, lods, quads, decal } => Request::Game {
+        Cmd::Game { model, out, tris, quality, tex, res, maps, split_angle, lods, quads, decal, max_error } => Request::Game {
             model: abs_path(&model)?,
             lib_dir,
             out: out.as_deref().map(abs_path).transpose()?,
             tris,
+            quality,
             tex,
             res,
             maps,
@@ -272,12 +293,14 @@ fn run() -> Result<()> {
             lods,
             quads,
             decals: parse_decals(&decal)?,
+            max_error,
         },
-        Cmd::Mesh { model, out, tris, tex, res, maps } => Request::Game {
+        Cmd::Mesh { model, out, tris, quality, tex, res, maps, max_error } => Request::Game {
             model: abs_path(&model)?,
             lib_dir,
             out: out.as_deref().map(abs_path).transpose()?,
             tris,
+            quality,
             tex,
             res,
             maps,
@@ -285,17 +308,20 @@ fn run() -> Result<()> {
             lods: Vec::new(),
             quads: false,
             decals: Vec::new(),
+            max_error,
         },
-        Cmd::Handoff { model, out, tris, tex, res, quads, quadriflow, decal } => Request::Handoff {
+        Cmd::Handoff { model, out, tris, quality, tex, res, quads, quadriflow, decal, max_error } => Request::Handoff {
             model: abs_path(&model)?,
             lib_dir,
             out: abs_path(&out)?,
             tris,
+            quality,
             tex,
             res,
             quads,
             quadriflow,
             decals: parse_decals(&decal)?,
+            max_error,
         },
         Cmd::Probe { model, drop, ray, point } => Request::Probe {
             model: abs_path(&model)?,

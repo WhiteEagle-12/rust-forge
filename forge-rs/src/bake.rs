@@ -34,6 +34,7 @@ pub fn bake_game_maps(
     mesh: &GameMesh,
     tex_size: u32,
     cell: f32,
+    mesh_err: f32,
 ) -> Result<(BakedMaps, f32)> {
     let s = tex_size as usize;
     let npix = s * s;
@@ -211,8 +212,33 @@ pub fn bake_game_maps(
 
     // Conservative max_move so thin shells (e.g. helmet wall / guard bars) never project onto the far side
     let eps = (0.5 * texel_m).max(2e-5 * model.scale);
-    let max_move = (0.65 * cell).max(1.5 * texel_m);
-    let baked = eng.bake_points(model, &pts, eps, max_move, true, true);
+    // A coarse mesh sits off the surface by up to its shape error, so the search reaches that far.
+    let max_move = (0.65 * cell).max(1.5 * texel_m).max(mesh_err / 3.0);
+    let mut baked = eng.bake_points(model, &pts, eps, max_move, true, true);
+    // Inside a thin wall, the nearest surface can be the far side. Where the surface found faces
+    // against the mesh, search again from outside the mesh and keep the hit that agrees better.
+    let nrm = |k: usize| Vec3::new(tn[covered_idx[k]][0], tn[covered_idx[k]][1], tn[covered_idx[k]][2]).normalize_or_zero();
+    let wrong: Vec<usize> = (0..pts.len()).filter(|&k| Vec3::from(baked.geom_n[k]).dot(nrm(k)) < 0.0).collect();
+    if !wrong.is_empty() {
+        let starts: Vec<[f32; 3]> = wrong
+            .iter()
+            .map(|&k| {
+                let p = Vec3::from(pts[k]);
+                let moved = (Vec3::from(baked.pos[k]) - p).length();
+                (p + nrm(k) * (2.0 * moved + texel_m)).into()
+            })
+            .collect();
+        let again = eng.bake_points(model, &starts, eps, max_move, true, true);
+        for (j, &k) in wrong.iter().enumerate() {
+            if Vec3::from(again.geom_n[j]).dot(nrm(k)) > Vec3::from(baked.geom_n[k]).dot(nrm(k)) {
+                macro_rules! take { ($($f:ident),*) => { $( baked.$f[k] = again.$f[j]; )* } }
+                take!(pos, geom_n, shade_n, color, rough, metal, ao, sss, emit, trans, part, coat, coat_rough, sheen, aniso);
+            }
+        }
+        if std::env::var("FORGE_PROFILE").is_ok() {
+            eprintln!("[prof] bake: {} of {} texels searched again from outside", wrong.len(), pts.len());
+        }
+    }
 
     // 5. Convert covered texels to RGB8 values in parallel (with exact MikkTSpace tangent-space normals!)
     let ncov = covered_idx.len();

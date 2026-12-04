@@ -253,7 +253,19 @@ An agent made 19 static game assets with Forge for a 3D game: wands, a flask and
 - **`forge check` gave a false alarm:** 0.02% "separate pieces" on a wand that exports as one piece. (Fixed: the check now uses the real mesh.)
 - **Glass drew opaque** in the game, as in gap 13a. The agent painted the liquid onto the glass surface.
 
-**Fix:** Make the triangle budget a hard limit. If a part cannot reach it, the decimator should flatten small grooves into the normal map by itself and say so in its output.
+**Fixed (decimator floor):** the export now picks the triangle count from the shape. `--quality background|prop|hero` keeps the 99% shape error within 0.6%, 0.25% or 0.1% of the model's size, and the normal map carries the rest. `--tris N` is met exactly unless that breaks the shape; then Forge says where it stopped. Small patches such as rivets join the part around them, and edges where two surfaces touch no longer pin the mesh.
+
+| Model | background | prop | hero |
+|---|---|---|---|
+| Diving helmet (0.8 m, many brass fittings) | 7.6k | 11.5k | 22.8k |
+| Raygun | 0.7k | 1.7k | 3.8k |
+| Oil lantern | 0.9k | 2.0k | 5.7k |
+| Mine cart | 1.9k | 3.1k | 7.8k |
+| Tesla pylon | 1.5k | 3.4k | 8.2k |
+| Chalice | 0.8k | 1.7k | 4.1k |
+| Statue | 1.8k | 1.8k | 4.0k |
+
+Before, the helmet could not go under 15,700 triangles, and at 20,000 it had 10% of its faces turned the wrong way. Now `--tris 20000` gives a 1.7 mm 99% error and 0.4% wrong-way faces.
 
 ## Rendering and platform
 
@@ -302,7 +314,7 @@ Every model compiles into one shader. Cost grows with the model's complexity:
 
 These are the steps to reach "Blender or better" for agents making static models and textures:
 
-1. Export correctness: ~~fix the tube distance and make `forge check` test the real mesh (gap 0)~~ done. Then close-up export quality (gap 1), with an automatic test that compares the preview and the export. Make the triangle budget a hard limit.
+1. Export correctness: ~~fix the tube distance and make `forge check` test the real mesh (gap 0)~~ done. Then close-up export quality (gap 1), with an automatic test that compares the preview and the export. ~~Make the triangle budget a hard limit~~ done: the shape sets the count.
 2. Texel density: per-part atlases or UDIMs, and tiling materials (gaps 9 and 10).
 3. Displacement into the geometry (gap 2).
 4. Thin parts and cards (gap 3).

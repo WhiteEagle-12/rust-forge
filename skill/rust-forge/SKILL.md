@@ -25,8 +25,8 @@ Rust Forge turns one GLSL SDF file (`model.glsl`) into a 3D model on the GPU wit
    - `forge preview model.glsl [--close X,Y,Z,R[,AZ,EL]]` — renders a labelled 9-view Cycles-matched sheet (hero, front, right, back left, top, two clay views, front left, parts) plus close-ups into `rounds/NNN/`. Negative coordinates work directly. Open every image with the Read tool before editing.
    - `forge view model.glsl -o v.png --mode beauty|clay|albedo|normals|parts|steps|slice [--axis x|y|z --offset 0.0]`
 4. **Export game-ready assets or hand off to Blender:**
-   - **Static game asset / LODs:** `forge game model.glsl -o model.glb --tris 60000 --tex 2048 --res 512 [--lods 60000,20000,5000] [--quads]` — sparse GPU dual contouring, part-preserving QEM remesh, MikkTSpace UVs, baked PBR + AO + Clearcoat/Sheen/Transmission/Emission maps. Use `--tex 4096 --tris 80000` for hero/studio close-ups.
-   - **Blender handoff:** `forge handoff model.glsl -o model.blend --tris 60000 --tex 2048 --quads [--quadriflow 15000]` — exports clean quad-dominant mesh + baked PBR maps and saves a Blender `.blend` with named objects, base at `z = 0`, and wired Principled BSDF materials.
+   - **Static game asset / LODs:** `forge game model.glsl -o model.glb [--quality background|prop|hero] [--tris N] [--lods 20000,8000,2000] [--quads]` — sparse GPU dual contouring, part-preserving QEM remesh, MikkTSpace UVs, baked PBR + AO + Clearcoat/Sheen/Transmission/Emission maps. The shape sets the triangle count; use `--quality hero --tex 4096` for close-ups.
+   - **Blender handoff:** `forge handoff model.glsl -o model.blend --quads [--quadriflow 15000]` — exports clean quad-dominant mesh + baked PBR maps and saves a Blender `.blend` with named objects, base at `z = 0`, and wired Principled BSDF materials.
 
 ## What Rust Forge cannot do — hand off to Blender
 

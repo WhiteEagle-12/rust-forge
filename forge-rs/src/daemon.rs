@@ -10,7 +10,7 @@ use crate::dual_contour::extract_sparse_dc;
 use crate::glb::{write_glb, write_quad_obj};
 use crate::gpu::GpuEngine;
 use crate::preview::{run_preview, run_view};
-use crate::remesh::{build_game_mesh, decimate_part_preserving, triangles_to_quads};
+use crate::remesh::{build_game_mesh, decimate_to_error, triangles_to_quads};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -53,7 +53,8 @@ pub enum Request {
         model: PathBuf,
         lib_dir: PathBuf,
         out: Option<PathBuf>,
-        tris: usize,
+        tris: Option<usize>,
+        quality: Quality,
         tex: u32,
         res: usize,
         maps: bool,
@@ -61,17 +62,20 @@ pub enum Request {
         lods: Vec<usize>,
         quads: bool,
         decals: Vec<(usize, PathBuf)>,
+        max_error: f32,
     },
     Handoff {
         model: PathBuf,
         lib_dir: PathBuf,
         out: PathBuf,
-        tris: usize,
+        tris: Option<usize>,
+        quality: Quality,
         tex: u32,
         res: usize,
         quads: bool,
         quadriflow: usize,
         decals: Vec<(usize, PathBuf)>,
+        max_error: f32,
     },
     Probe {
         model: PathBuf,
@@ -230,17 +234,17 @@ fn handle_inner(eng: &mut GpuEngine, req: Request) -> Result<(i32, String)> {
         Request::View { model, lib_dir, out, az, el, at, mode, size, samples, axis, offset } => {
             run_view(eng, &model, &lib_dir, &out, az, el, at.as_deref(), &mode, size, samples, &axis, offset)
         }
-        Request::Game { model, lib_dir, out, tris, tex, res, maps, split_angle, lods, quads, decals } => {
+        Request::Game { model, lib_dir, out, tris, quality, tex, res, maps, split_angle, lods, quads, decals, max_error } => {
             for (slot, p) in &decals {
                 eng.load_decal_png(*slot, p)?;
             }
-            run_game_export(eng, &model, &lib_dir, out.as_deref(), tris, tex, res, maps, split_angle, &lods, quads)
+            run_game_export(eng, &model, &lib_dir, out.as_deref(), tris, quality, tex, res, maps, split_angle, &lods, quads, max_error)
         }
-        Request::Handoff { model, lib_dir, out, tris, tex, res, quads, quadriflow, decals } => {
+        Request::Handoff { model, lib_dir, out, tris, quality, tex, res, quads, quadriflow, decals, max_error } => {
             for (slot, p) in &decals {
                 eng.load_decal_png(*slot, p)?;
             }
-            run_handoff(eng, &model, &lib_dir, &out, tris, tex, res, quads, quadriflow)
+            run_handoff(eng, &model, &lib_dir, &out, tris, quality, tex, res, quads, quadriflow, max_error)
         }
         Request::Probe { model, lib_dir, drops, rays, points } => {
             run_probe(eng, &model, &lib_dir, &drops, &rays, &points)
@@ -306,18 +310,42 @@ fn run_probe(
     Ok((0, out))
 }
 
+/// How closely the game mesh follows the model, for the distance it is seen from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+pub enum Quality {
+    /// Seen from far away or small on screen.
+    Background,
+    /// A normal game prop.
+    Prop,
+    /// Seen up close or large on screen.
+    Hero,
+}
+
+impl Quality {
+    /// 99% shape error as a share of the bounding-box diagonal, and the most triangles allowed.
+    fn target(self) -> (f64, usize) {
+        match self {
+            Quality::Background => (0.006, 20_000),
+            Quality::Prop => (0.0025, 60_000),
+            Quality::Hero => (0.001, 150_000),
+        }
+    }
+}
+
 pub fn run_game_export(
     eng: &mut GpuEngine,
     model_path: &Path,
     lib_dir: &Path,
     out_opt: Option<&Path>,
-    target_tris: usize,
+    target_tris: Option<usize>,
+    quality: Quality,
     tex_size: u32,
     res: usize,
     save_maps: bool,
     split_angle: f32,
     lods: &[usize],
     quads: bool,
+    max_error_mm: f32,
 ) -> Result<(i32, String)> {
     let t0 = Instant::now();
     let model_abs = crate::canonical(model_path).unwrap_or_else(|_| model_path.to_path_buf());
@@ -334,8 +362,14 @@ pub fn run_game_export(
     let t1 = Instant::now();
     let mut dense = extract_sparse_dc(eng, &model, res)?;
     crate::check::drop_air_pockets(&mut dense);
+    let split = crate::remesh::split_nonmanifold(&mut dense);
+    if prof {
+        eprintln!("[prof] split {split} edges shared by four triangles");
+    }
     let dense_tris = dense.tris.len();
     let cell = dense.cell;
+    let details = parse_details(&fs::read_to_string(&model_abs).unwrap_or_default())?;
+    let detail = vertex_detail(&dense, &details);
     if prof {
         eprintln!("[prof] dc={:.3}s ({dense_tris} tris)", t1.elapsed().as_secs_f64());
         let f = crate::check::mesh_fidelity(eng, &model, &dense.verts, &dense.tris, &dense.tri_parts, cell);
@@ -352,7 +386,24 @@ pub fn run_game_export(
         }
     }
 
-    let budgets: Vec<(usize, PathBuf, u32)> = if lods.is_empty() {
+    let diag = {
+        let (mut lo, mut hi) = (glam::Vec3::splat(f32::MAX), glam::Vec3::splat(f32::MIN));
+        for &v in &dense.verts {
+            lo = lo.min(v.into());
+            hi = hi.max(v.into());
+        }
+        (hi - lo).length() as f64
+    };
+    let area: f64 = dense
+        .tris
+        .iter()
+        .map(|t| {
+            let [a, b, c] = t.map(|i| glam::Vec3::from(dense.verts[i as usize]));
+            0.5 * (b - a).cross(c - a).length() as f64
+        })
+        .sum();
+
+    let budgets: Vec<(Option<usize>, PathBuf, u32)> = if lods.is_empty() {
         vec![(target_tris, base_out, tex_size)]
     } else {
         let stem = base_out.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
@@ -361,7 +412,7 @@ pub fn run_game_export(
             .map(|(idx, &tr)| {
                 let p = base_out.with_file_name(format!("{stem}_lod{idx}.glb"));
                 let ts = (tex_size >> idx.min(2)).max(512);
-                (tr, p, ts)
+                (Some(tr), p, ts)
             })
             .collect()
     };
@@ -370,94 +421,163 @@ pub fn run_game_export(
     use std::fmt::Write as _;
 
     for (budget, out_path, ltex) in budgets {
-        let t2 = Instant::now();
-        let (mut verts, mut tris_v, mut tri_parts, mut tri_glass) = if budget > 0 && dense_tris > budget {
-            decimate_part_preserving(&dense, budget)
-        } else {
-            (dense.verts.clone(), dense.tris.clone(), dense.tri_parts.clone(), dense.tri_glass.clone())
+        // The error estimate in the decimator follows the median distance, and the 99th percentile
+        // is a few times larger. Start below the target, then measure and adjust.
+        // Shape error target in metres and the most triangles allowed (0 = no limit).
+        let (target, cap) = match budget {
+            _ if max_error_mm > 0.0 => (max_error_mm as f64 * 1e-3, budget.unwrap_or(0)),
+            Some(n) => (f64::INFINITY, n),
+            None => {
+                let (share, n) = quality.target();
+                (share * diag, n)
+            }
         };
-        if prof { eprintln!("[prof] decimate={:.3}s (-> {} tris), open edges {}", t2.elapsed().as_secs_f64(), tris_v.len(), crate::check::open_edges(&verts, &tris_v)); }
+        // Patches smaller than this join the part around them: a few times the error target, or
+        // two triangles across at the budget, up to the prop size.
+        let island = if target.is_finite() { 4.0 * target } else if cap > 0 { (4.0 * Quality::Prop.target().0 * diag).min(2.0 * (2.0 * area / cap as f64).sqrt()) } else { 0.0 };
+        let mut limit = if target.is_finite() { target / 2.0 } else { f64::INFINITY };
+        let mut attempt = 0;
+        let mut limit_note = String::new();
+        type Try = (Vec<[f32; 3]>, Vec<[u32; 3]>, Vec<i32>, Vec<bool>, crate::check::Fidelity);
+        let mut prev: Option<Try> = None;
+        let mut best: Option<Try> = None;
+        let (verts, tris_v, tri_parts, tri_glass, fid) = loop {
+            let t2 = Instant::now();
+            let (verts, mut tris_v, mut tri_parts, mut tri_glass) = if (cap > 0 && dense_tris > cap) || target.is_finite() {
+                // Decimate down to the error limit; the cap applies only if that leaves too many.
+                // Past a point, fewer triangles break the shape. The cap stops there too.
+                let bound = if target.is_finite() { 2.0 * limit } else { 0.005 * diag };
+                let first = if target.is_finite() { decimate_to_error(&dense, 1, limit, &detail, island) } else { decimate_to_error(&dense, cap, bound, &detail, island) };
+                if target.is_finite() && cap > 0 && first.1.len() > cap {
+                    decimate_to_error(&dense, cap, bound, &detail, island)
+                } else {
+                    first
+                }
+            } else {
+                (dense.verts.clone(), dense.tris.clone(), dense.tri_parts.clone(), dense.tri_glass.clone())
+            };
+            if prof {
+                eprintln!("[prof] decimate={:.3}s (-> {} tris), open edges {}", t2.elapsed().as_secs_f64(), tris_v.len(), crate::check::open_edges(&verts, &tris_v));
+                let f = crate::check::mesh_fidelity(eng, &model, &verts, &tris_v, &tri_parts, cell);
+                eprintln!("[prof] decimated: p50 {:.3} p99 {:.3} mm, wrong part {:.2}%, flipped {:.2}%", f.p50 * 1e3, f.p99 * 1e3, f.wrong_part * 100.0, f.flipped * 100.0);
+            }
 
-        let t3 = Instant::now();
-        let (mut proj_v, _) = eng.project_points(&model, &verts, 0.25 * cell, 0.45 * cell, true);
-        // Where projection collapses a triangle, keep its corners where they were. Dropping the
-        // triangle would leave a crack.
-        // A triangle counts as flat where the UV unwrap would ignore it.
-        let flat = 4.0 * crate::remesh::uv_min_area(&verts);
-        // Returns > 1 for a triangle that is not flat: area above the unwrap limit, and height
-        // above 1e-5 of the longest edge (collinear corners).
-        let area2 = |v: &[[f32; 3]], t: [u32; 3]| {
-            let [a, b, c] = t.map(|i| glam::Vec3::from(v[i as usize]));
-            let a2 = (b - a).cross(c - a).length();
-            let l2 = (b - a).length_squared().max((c - b).length_squared()).max((a - c).length_squared());
-            (0.5 * a2 / flat).min(a2 / (1e-5 * l2).max(1e-30))
+            let t3 = Instant::now();
+            // The vertices are not projected onto the model surface: the decimator already places
+            // them on it, and projection turned triangles and raised the error.
+            // A triangle counts as flat where the UV unwrap would ignore it.
+            let flat = 4.0 * crate::remesh::uv_min_area(&verts);
+            // Returns > 1 for a triangle that is not flat: area above the unwrap limit, and height
+            // above 1e-5 of the longest edge (collinear corners).
+            let area2 = |v: &[[f32; 3]], t: [u32; 3]| {
+                let [a, b, c] = t.map(|i| glam::Vec3::from(v[i as usize]));
+                let a2 = (b - a).cross(c - a).length();
+                let l2 = (b - a).length_squared().max((c - b).length_squared()).max((a - c).length_squared());
+                (0.5 * a2 / flat).min(a2 / (1e-5 * l2).max(1e-30))
+            };
+
+            // Collapse the shortest edge of each flat triangle, so its neighbours close up, then drop
+            // the triangles that became flat.
+            let mut weld: Vec<u32> = (0..verts.len() as u32).collect();
+            fn root(w: &mut [u32], mut i: u32) -> u32 {
+                while w[i as usize] != i {
+                    w[i as usize] = w[w[i as usize] as usize];
+                    i = w[i as usize];
+                }
+                i
+            }
+            // A collapse moves a vertex and can flatten a neighbour, so repeat until none is flat.
+            for _ in 0..8 {
+                let mut changed = false;
+                for &t in &tris_v {
+                    let t = t.map(|v| root(&mut weld, v));
+                    if t[0] == t[1] || t[1] == t[2] || t[0] == t[2] || area2(&verts, t) > 1.0 {
+                        continue;
+                    }
+                    let d = |i: usize, j: usize| (glam::Vec3::from(verts[t[i] as usize]) - glam::Vec3::from(verts[t[j] as usize])).length_squared();
+                    let (i, j) = [(0, 1), (1, 2), (2, 0)].into_iter().min_by(|x, y| d(x.0, x.1).total_cmp(&d(y.0, y.1))).unwrap();
+                    // A long flat triangle stays: a collapse would move a vertex far, and it has no area to show.
+                    if d(i, j) > (0.5 * cell) * (0.5 * cell) {
+                        continue;
+                    }
+                    weld[t[j] as usize] = t[i];
+                    changed = true;
+                }
+                if !changed {
+                    break;
+                }
+            }
+            for t in tris_v.iter_mut() {
+                *t = t.map(|v| root(&mut weld, v));
+            }
+            let mut keep_tris = Vec::with_capacity(tris_v.len());
+            let mut keep_parts = Vec::with_capacity(tri_parts.len());
+            let mut keep_glass = Vec::with_capacity(tri_glass.len());
+            for i in 0..tris_v.len() {
+                let t = tris_v[i];
+                if t[0] != t[1] && t[1] != t[2] && t[0] != t[2] {
+                    keep_tris.push(t);
+                    keep_parts.push(tri_parts[i]);
+                    keep_glass.push(tri_glass[i]);
+                }
+            }
+            tris_v = keep_tris;
+            tri_parts = keep_parts;
+            tri_glass = keep_glass;
+            if prof { eprintln!("[prof] project={:.3}s, open edges {}", t3.elapsed().as_secs_f64(), crate::check::open_edges(&verts, &tris_v)); }
+
+            let fid = crate::check::mesh_fidelity(eng, &model, &verts, &tris_v, &tri_parts, cell);
+            attempt += 1;
+            if !target.is_finite() {
+                if cap > 0 && tris_v.len() * 50 > cap * 51 {
+                    limit_note = format!("\n{cap} triangles are too few for this shape. Forge stopped at {} to keep the shape.", tris_v.len());
+                }
+                break (verts, tris_v, tri_parts, tri_glass, fid);
+            }
+            let capped = cap > 0 && tris_v.len() * 50 >= cap * 49;
+            let cur = (verts, tris_v, tri_parts, tri_glass, fid);
+            if cur.4.p99 <= target {
+                // Met: keep the smallest mesh that meets the target, and loosen if there is room.
+                let room = cur.4.p99 < 0.8 * target;
+                let (old_p99, n) = (cur.4.p99, cur.1.len());
+                if best.as_ref().is_none_or(|b| n < b.1.len()) {
+                    best = Some(cur);
+                }
+                if !room || attempt >= 3 {
+                    break best.take().unwrap();
+                }
+                if prof { eprintln!("[prof] {n} tris give 99% error {:.3} mm; loosen", old_p99 * 1e3); }
+                limit *= (0.9 * target / old_p99).min(3.0);
+                continue;
+            }
+            if let Some(b) = best.take() {
+                // A looser try missed: the last mesh that met the target is the answer.
+                break b;
+            }
+            // More triangles that do not lower the error much are waste: the rest of the error is
+            // in the dense mesh. Keep the smaller mesh.
+            if let Some(p) = prev.take() {
+                if cur.4.p99 > 0.8 * p.4.p99 {
+                    limit_note = format!("\nThe shape error target {:.3} mm is below what --res {res} allows. Export with a higher --res to reach it.", target * 1e3);
+                    break p;
+                }
+            }
+            if capped || attempt >= 3 {
+                if capped {
+                    limit_note = format!("\nThe shape error target {:.3} mm needs more than {cap} triangles. Set a higher --tris to allow more.", target * 1e3);
+                }
+                break cur;
+            }
+            if prof { eprintln!("[prof] {} tris give 99% error {:.3} mm; tighten", cur.1.len(), cur.4.p99 * 1e3); }
+            limit *= (0.9 * target / cur.4.p99).max(0.25);
+            prev = Some(cur);
         };
-        for &t in &tris_v {
-            if area2(&proj_v, t) <= 1.0 && area2(&verts, t) > 1.0 {
-                for i in t {
-                    proj_v[i as usize] = verts[i as usize];
-                }
-            }
-        }
-        verts = proj_v;
-
-        // Collapse the shortest edge of each flat triangle, so its neighbours close up, then drop
-        // the triangles that became flat.
-        let mut weld: Vec<u32> = (0..verts.len() as u32).collect();
-        fn root(w: &mut [u32], mut i: u32) -> u32 {
-            while w[i as usize] != i {
-                w[i as usize] = w[w[i as usize] as usize];
-                i = w[i as usize];
-            }
-            i
-        }
-        // A collapse moves a vertex and can flatten a neighbour, so repeat until none is flat.
-        for _ in 0..8 {
-            let mut changed = false;
-            for &t in &tris_v {
-                let t = t.map(|v| root(&mut weld, v));
-                if t[0] == t[1] || t[1] == t[2] || t[0] == t[2] || area2(&verts, t) > 1.0 {
-                    continue;
-                }
-                let d = |i: usize, j: usize| (glam::Vec3::from(verts[t[i] as usize]) - glam::Vec3::from(verts[t[j] as usize])).length_squared();
-                let (i, j) = [(0, 1), (1, 2), (2, 0)].into_iter().min_by(|x, y| d(x.0, x.1).total_cmp(&d(y.0, y.1))).unwrap();
-                // A long flat triangle stays: a collapse would move a vertex far, and it has no area to show.
-                if d(i, j) > (0.5 * cell) * (0.5 * cell) {
-                    continue;
-                }
-                weld[t[j] as usize] = t[i];
-                changed = true;
-            }
-            if !changed {
-                break;
-            }
-        }
-        for t in tris_v.iter_mut() {
-            *t = t.map(|v| root(&mut weld, v));
-        }
-        let mut keep_tris = Vec::with_capacity(tris_v.len());
-        let mut keep_parts = Vec::with_capacity(tri_parts.len());
-        let mut keep_glass = Vec::with_capacity(tri_glass.len());
-        for i in 0..tris_v.len() {
-            let t = tris_v[i];
-            if t[0] != t[1] && t[1] != t[2] && t[0] != t[2] {
-                keep_tris.push(t);
-                keep_parts.push(tri_parts[i]);
-                keep_glass.push(tri_glass[i]);
-            }
-        }
-        tris_v = keep_tris;
-        tri_parts = keep_parts;
-        tri_glass = keep_glass;
-        if prof { eprintln!("[prof] project={:.3}s, open edges {}", t3.elapsed().as_secs_f64(), crate::check::open_edges(&verts, &tris_v)); }
-
-        let fid = crate::check::mesh_fidelity(eng, &model, &verts, &tris_v, &tri_parts, cell);
         let t4 = Instant::now();
         let game_mesh = build_game_mesh(&verts, &tris_v, &tri_parts, &tri_glass, split_angle, ltex)?;
         if prof { eprintln!("[prof] uv+mikkt={:.3}s ({} verts), open edges {}", t4.elapsed().as_secs_f64(), game_mesh.pos.len(), crate::check::open_edges(&game_mesh.pos, &game_mesh.tris)); }
 
         let t5 = Instant::now();
-        let (baked_maps, texel_m) = bake_game_maps(eng, &model, &game_mesh, ltex, cell)?;
+        let (baked_maps, texel_m) = bake_game_maps(eng, &model, &game_mesh, ltex, cell, fid.p99 as f32)?;
         if prof { eprintln!("[prof] bake={:.3}s", t5.elapsed().as_secs_f64()); }
 
         let t6 = Instant::now();
@@ -512,7 +632,7 @@ pub fn run_game_export(
 
         let _ = writeln!(
             summary,
-            "GLB: {}\n{} vertices, {} triangles (from {}), {} part(s), {} maps at {} x {}, {:.2} mm/texel, {:.1} MB ({:.2} s){}\nParts: {}\nShape error: median {:.3} mm, 99% under {:.3} mm, largest {:.3} mm. Wrong part on {:.2}% of the surface. Facing the wrong way: {:.3}%.{}",
+            "GLB: {}\n{} vertices, {} triangles (from {}), {} part(s), {} maps at {} x {}, {:.2} mm/texel, {:.1} MB ({:.2} s){}\nParts: {}\nShape error: median {:.3} mm, 99% under {:.3} mm{}, largest {:.3} mm. Wrong part on {:.2}% of the surface. Facing the wrong way: {:.3}%.{}",
             out_abs.display(),
             game_mesh.pos.len(),
             game_mesh.tris.len(),
@@ -528,10 +648,11 @@ pub fn run_game_export(
             breakdown.join(", "),
             fid.p50 * 1000.0,
             fid.p99 * 1000.0,
+            if target.is_finite() { format!(" (target {:.3} mm)", target * 1e3) } else { String::new() },
             fid.max * 1000.0,
             fid.wrong_part * 100.0,
             fid.flipped * 100.0,
-            holes
+            holes + &limit_note
         );
     }
     Ok((0, summary))
@@ -542,11 +663,13 @@ fn run_handoff(
     model_path: &Path,
     lib_dir: &Path,
     out_blend: &Path,
-    tris: usize,
+    tris: Option<usize>,
+    quality: Quality,
     tex: u32,
     res: usize,
     quads: bool,
     quadriflow: usize,
+    max_error: f32,
 ) -> Result<(i32, String)> {
     let glb_tmp = out_blend.with_extension("glb");
     let (_, mut out_text) = run_game_export(
@@ -555,12 +678,14 @@ fn run_handoff(
         lib_dir,
         Some(&glb_tmp),
         tris,
+        quality,
         tex,
         res,
         false,
         40.0,
         &[],
         quads,
+        max_error,
     )?;
     let handoff_script = lib_dir
         .parent()
@@ -707,4 +832,62 @@ pub fn send_to_daemon(forced_gpu: Option<usize>, req: &Request, auto_spawn: bool
     reader.read_line(&mut line)?;
     let resp: Response = serde_json::from_str(&line).context("Invalid daemon response")?;
     Ok(resp)
+}
+
+/// One `// @detail` line: a part or a sphere that keeps `factor` times tighter in the export.
+enum Detail {
+    Part(i32, f32),
+    Sphere([f32; 3], f32, f32),
+}
+
+/// Parses `// @detail part N FACTOR` and `// @detail X,Y,Z,RADIUS FACTOR`.
+fn parse_details(src: &str) -> Result<Vec<Detail>> {
+    let mut out = Vec::new();
+    for (i, line) in src.lines().enumerate() {
+        let Some(pos) = line.find("@detail") else { continue };
+        let w: Vec<&str> = line[pos + 7..].split_whitespace().collect();
+        let bad = || anyhow::anyhow!("Line {}: use `// @detail part N FACTOR` or `// @detail X,Y,Z,RADIUS FACTOR`", i + 1);
+        let d = match w.as_slice() {
+            ["part", n, f] => Detail::Part(n.parse().map_err(|_| bad())?, f.parse().map_err(|_| bad())?),
+            [xyzr, f] => {
+                let v: Vec<f32> = xyzr.split(',').map(|x| x.trim().parse()).collect::<Result<_, _>>().map_err(|_| bad())?;
+                if v.len() != 4 {
+                    return Err(bad());
+                }
+                Detail::Sphere([v[0], v[1], v[2]], v[3], f.parse().map_err(|_| bad())?)
+            }
+            _ => return Err(bad()),
+        };
+        out.push(d);
+    }
+    Ok(out)
+}
+
+/// Error multiplier for each vertex: the largest factor of any `@detail` that covers it.
+fn vertex_detail(mesh: &crate::mesh_types::DenseMesh, details: &[Detail]) -> Vec<f32> {
+    let mut f = vec![1.0f32; mesh.verts.len()];
+    if details.is_empty() {
+        return f;
+    }
+    for d in details {
+        match *d {
+            Detail::Part(part, k) => {
+                for (t, tri) in mesh.tris.iter().enumerate() {
+                    if mesh.tri_parts[t] == part {
+                        for &v in tri {
+                            f[v as usize] = f[v as usize].max(k);
+                        }
+                    }
+                }
+            }
+            Detail::Sphere(c, r, k) => {
+                for (v, p) in mesh.verts.iter().enumerate() {
+                    if (glam::Vec3::from(*p) - glam::Vec3::from(c)).length() <= r {
+                        f[v] = f[v].max(k);
+                    }
+                }
+            }
+        }
+    }
+    f
 }

@@ -12,8 +12,8 @@ Run the `forge` binary in `forge-rs/target/release/`. It finds `lib/` next to th
 | `forge preview model.glsl` | 1 round | Runs the checks, renders a labelled sheet of 9 views, saves the round in `rounds/NNN/` next to the model. Under 1 s. |
 | `forge preview model.glsl --close X,Y,Z,R` | same round | Also renders a close-up centred on a point, framing radius R. Add `,AZ,EL` to set the camera angle. Repeat `--close` for more. |
 | `forge view model.glsl -o a.png --az 120 --el 30 --at X,Y,Z,R --mode beauty` | 1 round | One image. Modes: `beauty`, `clay`, `albedo`, `normals`, `parts`, `steps`, `slice` (with `--axis x --offset 0.1`). |
-| `forge game model.glsl --tris 40000 --tex 2048` | free | Exports `model.glb` for game engines and other 3D tools: a low-poly mesh with UV maps and baked maps (base colour, metal-rough, normal, emission). One named node for each part. About 2 s. |
-| `forge mesh model.glsl` | free | Same as `game`, with studio defaults (80,000 triangles, 4096 maps). |
+| `forge game model.glsl` | free | Exports `model.glb` for game engines and other 3D tools: a low-poly mesh with UV maps and baked maps (base colour, metal-rough, normal, emission). One named node for each part. The shape sets the triangle count (see below). About 2–15 s. |
+| `forge mesh model.glsl` | free | Same as `game`, with `--quality hero` and 4096 maps. |
 
 Run `check` as often as you like before you use a round. The preview uses the same lights, background and exposure as the final studio render. Read the sheet image after each preview. The sheet has: front right (large), front, right side, back left, top, two clay views (form only, no colour), front left, and a parts view (one flat colour for each part).
 
@@ -108,6 +108,8 @@ void finish(vec3 p, Surf s, inout Material m) {
 
 ### Scatter
 
+`// @detail part 3 4` keeps part 3 four times closer to the model than the rest. `// @detail 0.1,0.5,0,0.05 3` does the same for a sphere at (0.1, 0.5, 0) with radius 0.05. Use it for a face, a logo or a grip that is seen up close.
+
 `// @scatter 0 count=300 r=0.006..0.014 normal_y=0.5 part=1 seed=7` drops instances of group 0 onto the upward faces of part 1. Draw them in `map`:
 
 - `sdScatterPebbles(p, 0)` gives half-sunk pebbles. `sdScatterRivets(p, 1)` gives dome rivets.
@@ -118,7 +120,10 @@ void finish(vec3 p, Surf s, inout Material m) {
 | Command | What it does |
 |---|---|
 | `forge probe model.glsl --drop X,Z` | Drops a ray from above and prints the surface point, normal and part. Also `--ray X,Y,Z,DX,DY,DZ` and `--point X,Y,Z`. Use it to place one part on another. |
-| `forge game model.glsl --lods 60000,20000,5000` | Also writes `_lod0`, `_lod1` and `_lod2` GLB files, and prints the triangles of each part. |
+| `forge game model.glsl --quality hero` | Sets how close the model is seen: `background`, `prop` (default) or `hero`. Forge uses as few triangles as keep the shape within 0.6%, 0.25% or 0.1% of the model's size. The normal map carries the smaller detail. |
+| `forge game model.glsl --max-error 0.5` | Keeps the shape within 0.5 mm instead, with as few triangles as that allows. |
+| `forge game model.glsl --tris 8000` | Uses exactly 8,000 triangles. If that breaks the shape, Forge stops above it and says so. |
+| `forge game model.glsl --lods 20000,8000,2000` | Writes `_lod0`, `_lod1` and `_lod2` GLB files with those triangle counts, and prints the triangles of each part. |
 | `forge game model.glsl --quads` | Also writes a quad-dominant `.obj` with `.mtl` and PBR maps. |
 | `forge handoff model.glsl -o rig_ready.blend` | Exports the model and builds a Blender file ready for rigging: one object per part, origins at the world origin, base at z = 0, full Principled materials, images packed. Add `--quads` for quad topology, or `--quadriflow N` for about N QuadriFlow quads per part. |
 
