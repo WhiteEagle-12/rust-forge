@@ -359,9 +359,17 @@ pub fn run_check(
 }
 
 /// Connected pieces of an extracted mesh, largest first, as (surface area, area-weighted centre).
-pub fn mesh_pieces(mesh: &crate::mesh_types::DenseMesh) -> Vec<(f64, [f64; 3])> {
-    let n = mesh.verts.len();
-    let mut parent: Vec<u32> = (0..n as u32).collect();
+pub struct MeshPiece {
+    pub area: f64,
+    pub centre: [f64; 3],
+    /// Signed volume. A negative value means the normals point inward: the inner wall of a hollow part.
+    pub volume: f64,
+    pub tris: usize,
+}
+
+/// Connected pieces of a triangle mesh: the piece index of each triangle, and the pieces.
+pub fn tri_pieces(verts: &[[f32; 3]], tris: &[[u32; 3]]) -> (Vec<u32>, Vec<MeshPiece>) {
+    let mut parent: Vec<u32> = (0..verts.len() as u32).collect();
     fn find(p: &mut [u32], mut x: u32) -> u32 {
         while p[x as usize] != x {
             p[x as usize] = p[p[x as usize] as usize];
@@ -369,7 +377,7 @@ pub fn mesh_pieces(mesh: &crate::mesh_types::DenseMesh) -> Vec<(f64, [f64; 3])> 
         }
         x
     }
-    for t in &mesh.tris {
+    for t in tris {
         let a = find(&mut parent, t[0]);
         for &v in &t[1..] {
             let b = find(&mut parent, v);
@@ -378,21 +386,66 @@ pub fn mesh_pieces(mesh: &crate::mesh_types::DenseMesh) -> Vec<(f64, [f64; 3])> 
             }
         }
     }
-    let mut acc = std::collections::HashMap::<u32, (f64, [f64; 3])>::new();
-    for t in &mesh.tris {
-        let [a, b, c] = t.map(|i| Vec3::from(mesh.verts[i as usize]));
+    let mut index = std::collections::HashMap::<u32, u32>::new();
+    let mut pieces = Vec::<MeshPiece>::new();
+    let mut labels = Vec::with_capacity(tris.len());
+    for t in tris {
+        let root = find(&mut parent, t[0]);
+        let id = *index.entry(root).or_insert_with(|| {
+            pieces.push(MeshPiece { area: 0.0, centre: [0.0; 3], volume: 0.0, tris: 0 });
+            pieces.len() as u32 - 1
+        });
+        labels.push(id);
+        let [a, b, c] = t.map(|i| Vec3::from(verts[i as usize]));
         let area = 0.5 * (b - a).cross(c - a).length() as f64;
         let ctr = (a + b + c) / 3.0;
-        let e = acc.entry(find(&mut parent, t[0])).or_insert((0.0, [0.0; 3]));
-        e.0 += area;
-        e.1[0] += area * ctr.x as f64;
-        e.1[1] += area * ctr.y as f64;
-        e.1[2] += area * ctr.z as f64;
+        let e = &mut pieces[id as usize];
+        e.area += area;
+        e.centre[0] += area * ctr.x as f64;
+        e.centre[1] += area * ctr.y as f64;
+        e.centre[2] += area * ctr.z as f64;
+        e.volume += a.dot(b.cross(c)) as f64 / 6.0;
+        e.tris += 1;
     }
-    let mut out: Vec<(f64, [f64; 3])> = acc
-        .into_values()
-        .map(|(a, s)| (a, if a > 0.0 { [s[0] / a, s[1] / a, s[2] / a] } else { s }))
-        .collect();
-    out.sort_by(|x, y| y.0.total_cmp(&x.0));
+    for p in &mut pieces {
+        if p.area > 0.0 {
+            p.centre = p.centre.map(|v| v / p.area);
+        }
+    }
+    (labels, pieces)
+}
+
+/// Connected pieces of a mesh, largest surface first.
+pub fn mesh_pieces(mesh: &crate::mesh_types::DenseMesh) -> Vec<MeshPiece> {
+    let mut out = tri_pieces(&mesh.verts, &mesh.tris).1;
+    out.sort_by(|x, y| y.area.total_cmp(&x.area));
     out
+}
+
+/// Removes small sealed air pockets: pieces with inward normals and under 0.1% of the surface.
+/// They form where two shapes almost touch inside a solid. Nobody can see them.
+pub fn drop_air_pockets(verts: &mut Vec<[f32; 3]>, tris: &mut Vec<[u32; 3]>) {
+    let (labels, pieces) = tri_pieces(verts, tris);
+    let total: f64 = pieces.iter().map(|p| p.area).sum();
+    let drop: Vec<bool> = pieces.iter().map(|p| p.volume < 0.0 && p.area < 0.001 * total).collect();
+    if !drop.iter().any(|&d| d) {
+        return;
+    }
+    let mut remap = vec![u32::MAX; verts.len()];
+    let mut new_verts = Vec::with_capacity(verts.len());
+    let mut new_tris = Vec::with_capacity(tris.len());
+    for (t, &l) in tris.iter().zip(&labels) {
+        if drop[l as usize] {
+            continue;
+        }
+        new_tris.push(t.map(|i| {
+            if remap[i as usize] == u32::MAX {
+                remap[i as usize] = new_verts.len() as u32;
+                new_verts.push(verts[i as usize]);
+            }
+            remap[i as usize]
+        }));
+    }
+    *verts = new_verts;
+    *tris = new_tris;
 }

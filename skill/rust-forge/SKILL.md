@@ -18,7 +18,7 @@ Rust Forge turns one GLSL SDF file (`model.glsl`) into a 3D model on the GPU wit
 1. **Write `model.glsl`** (Y-up, +Z front, units in metres, base at `y = 0`).
    - Declare `const vec3 BOUNDS_MIN = vec3(...);`, `const vec3 BOUNDS_MAX = vec3(...);`, and `Field map(vec3 p)` (optional `void finish(vec3 p, Surf s, inout Material m)` and `float bump(vec3 p, Material m)`).
    - Tag distinct parts with `// @part N name` and `withPart(m, float(N))`. **Always give thin or intricate features (bars, straps, rings, teeth, claws, rivets) their own `@part`** so curvature-aware QEM remeshing preserves their sharpness.
-2. **Check & probe (free, ~0.01–0.5 s):**
+2. **Check & probe (free, ~0.01–2 s):**
    - `forge check model.glsl` — compiles, checks bounds, floating pieces, and distance gradient health, and pre-warms the preview shader in the background daemon.
    - `forge probe model.glsl --drop X,Z` / `--ray X,Y,Z,DX,DY,DZ` / `--point X,Y,Z` — returns exact millimeter surface hit, normal, signed distance, and part ID. Use this instead of guessing coordinates to seat sub-parts flush with zero floating or intersection.
 3. **Iterate rapidly with previews (~0.25–0.75 s after `check`):**

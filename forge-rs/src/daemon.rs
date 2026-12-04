@@ -169,22 +169,28 @@ fn handle_inner(eng: &mut GpuEngine, req: Request) -> Result<(i32, String)> {
                 let mesh = extract_sparse_dc(eng, &m, mesh_res)?;
                 let pieces = crate::check::mesh_pieces(&mesh);
                 rep.warnings.retain(|w| !w.contains("separate pieces do not touch"));
-                if pieces.len() > 1 {
-                    let total: f64 = pieces.iter().map(|p| p.0).sum();
-                    let items: Vec<String> = pieces
+                let total: f64 = pieces.iter().map(|p| p.area).sum();
+                // A large piece with inward normals is the inner wall of a hollow part, not a loose piece.
+                let loose: Vec<_> = pieces
+                    .iter()
+                    .skip(1)
+                    .filter(|p| p.volume > 0.0 || p.area < 0.001 * total)
+                    .collect();
+                if !loose.is_empty() {
+                    let items: Vec<String> = loose
                         .iter()
-                        .skip(1)
                         .take(8)
-                        .map(|(a, c)| format!("({:.3}, {:.3}, {:.3}) {:.2}%", c[0], c[1], c[2], 100.0 * a / total))
+                        .map(|p| format!("({:.3}, {:.3}, {:.3}) {:.2}%, {} triangles", p.centre[0], p.centre[1], p.centre[2], 100.0 * p.area / total, p.tris))
                         .collect();
-                    let tiny = pieces.iter().skip(1).filter(|p| p.0 < 0.001 * total).count();
+                    let tiny = loose.iter().filter(|p| p.area < 0.001 * total).count();
                     let mut w = format!(
-                        "The exported mesh has {} separate pieces. Pieces besides the largest, as (centre) share of surface: {}. If a piece should be attached, move it or raise the blend width.",
-                        pieces.len(),
+                        "The exported mesh has {} loose {}. Each is listed as (centre), share of surface, triangles: {}. If a piece should be attached, move it or raise the blend width.",
+                        loose.len(),
+                        if loose.len() == 1 { "piece" } else { "pieces" },
                         items.join("; ")
                     );
-                    if tiny >= 5 {
-                        w.push_str(&format!(" {tiny} pieces are very small. Many small pieces along one shape mean its distance is wrong there: test it with `forge probe --point`."));
+                    if tiny > 0 {
+                        w.push_str(&format!(" {tiny} {} under 0.1% of the surface. They usually come from a part thinner than the mesh cells or from a shape whose distance is wrong: test it with `forge probe --point`, or export with a higher --res.", if tiny == 1 { "is" } else { "are" }));
                     }
                     rep.warnings.push(w);
                 }

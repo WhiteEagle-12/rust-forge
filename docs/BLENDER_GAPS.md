@@ -33,27 +33,26 @@ Quality on the hard-surface helmet test was a tie: Forge 32.0 and Blender 31.5 o
 
 These are listed by priority.
 
-### 0. Some library shapes tear when exported, and `forge check` does not see it
+### 0. Some library shapes tore when exported, and `forge check` did not see it (fixed)
 
-`sdPipe`, `sdCubicTube` and `sdEasedCubicTube` refine the nearest point on the curve with a few Newton steps. On curved tubes, the refinement can land on the wrong point. The distance is then wrong, and parts of the inside of the tube read as outside.
+`sdPipe`, `sdCubicTube` and `sdEasedCubicTube` refine the nearest point on the curve with Newton steps. On curved tubes, the last step could climb away from the nearest point. The distance was then wrong, and parts of the inside of the tube read as outside. The preview and the old `forge check` sampled too sparsely to show it.
 
-The preview and `forge check` sample too sparsely to show it, but the mesh export does.
+The game props below found the same fault on several models: the lantern cage, prism prongs, chalice handles, vat pipes and pylon wire.
+
+**Fixed:**
+- The tube code now keeps the lowest distance it finds, and steps down the slope where the curve bends away.
+- `forge check` now builds the export mesh (`--mesh-res`, default 384) and counts its loose pieces. It no longer gives false alarms from grid sampling.
+- The export removes small sealed air pockets. These form inside a solid where two shapes almost touch.
 
 Test: six curved 6 mm wires.
 
 | Built with | `forge check` | Exported mesh | Label |
 |---|---|---|---|
-| `sdPipe` | No problems found | 226 separate pieces | Measured |
-| `sdBezierSweep(..., 20)` | No problems found | 2 pieces | Measured |
+| `sdPipe`, before | No problems found | 226 separate pieces | Measured |
+| `sdPipe`, after | No problems found | 1 piece | Measured |
+| Old library, new check | Warns: 85 loose pieces | — | Measured |
 
-The game props below found the same fault on several models. The lantern cage, prism prongs, chalice handles, vat pipes and pylon wire all exported in slices. The agent that made them found it only by counting connected pieces in the GLB.
-
-Blender has no such step, because what it shows is the mesh it delivers.
-
-**Fix:**
-- Make `forge check` count connected pieces on a real extracted mesh.
-- Seed the Newton steps from several points on the curve, and keep the lowest distance.
-- Until both are done, use `sdBezierSweep` with 16 to 24 segments for tubes.
+Previews of the ray gun, fox and helmet are pixel-identical before and after. `forge check` now takes 0.3 to 1.7 s instead of 0.02 to 0.4 s.
 
 ### 1. Exported meshes lose quality in close-up
 
@@ -247,10 +246,10 @@ Label: seen once, in the game.
 
 An agent made 19 static game assets with Forge for a 3D game: wands, a flask and props from 0.4 m to 4.8 m. Each was about 10,000 to 14,000 triangles. Rigged creatures were also made in Forge and then rigged in Blender. Every final GLB rendered with no holes in Blender. The agent reported these problems:
 
-- **Tubes tore apart** in the export, as in gap 0. The agent changed every tube to `sdBezierSweep`.
+- **Tubes tore apart** in the export, as in gap 0. The agent changed every tube to `sdBezierSweep`. (Fixed.)
 - **Thin rings and pins** needed `--res 384`, not 320.
 - **The decimator has a floor.** Stave grooves as geometry held a keg at 10,700 triangles, whatever the budget was. A deep liquid volume gave 72,000 triangles against a 10,000 budget. The agent moved the grooves into the normal map and made the liquid a thin disc.
-- **`forge check` gave a false alarm:** 0.02% "separate pieces" on a wand that exports as one piece.
+- **`forge check` gave a false alarm:** 0.02% "separate pieces" on a wand that exports as one piece. (Fixed: the check now uses the real mesh.)
 - **Glass drew opaque** in the game, as in gap 13a. The agent painted the liquid onto the glass surface.
 
 **Fix:** Make the triangle budget a hard limit. If a part cannot reach it, the decimator should flatten small grooves into the normal map by itself and say so in its output.
@@ -302,7 +301,7 @@ Every model compiles into one shader. Cost grows with the model's complexity:
 
 These are the steps to reach "Blender or better" for agents making static models and textures:
 
-1. Export correctness: fix the tube distance and make `forge check` test the real mesh (gap 0). Then close-up export quality (gap 1), with an automatic test that compares the preview and the export. Make the triangle budget a hard limit.
+1. Export correctness: ~~fix the tube distance and make `forge check` test the real mesh (gap 0)~~ done. Then close-up export quality (gap 1), with an automatic test that compares the preview and the export. Make the triangle budget a hard limit.
 2. Texel density: per-part atlases or UDIMs, and tiling materials (gaps 9 and 10).
 3. Displacement into the geometry (gap 2).
 4. Thin parts and cards (gap 3).

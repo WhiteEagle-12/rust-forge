@@ -44,7 +44,7 @@ Prebuilt Linux and Windows binaries are on the [Releases](https://github.com/Whi
 
 ```sh
 F=forge-rs/target/release/forge
-$F check examples/raygun/model.glsl                     # compile and check (free, < 0.5 s)
+$F check examples/raygun/model.glsl                     # compile and check (free, < 2 s)
 $F preview examples/raygun/model.glsl                   # 9-view sheet in examples/raygun/rounds/001/
 $F probe examples/raygun/model.glsl --drop 0,0          # exact surface point under (x, z)
 $F game examples/raygun/model.glsl -o raygun.glb --tris 40000 --tex 2048

@@ -8,7 +8,7 @@ Run the `forge` binary in `forge-rs/target/release/`. It finds `lib/` next to th
 
 | Command | Cost | What it does |
 |---|---|---|
-| `forge check model.glsl` | free | Compiles the model and runs the checks. Prints text only. Under 0.5 s. |
+| `forge check model.glsl` | free | Compiles the model, runs the checks and builds the export mesh to find loose pieces. Prints text only. Under 2 s. |
 | `forge preview model.glsl` | 1 round | Runs the checks, renders a labelled sheet of 9 views, saves the round in `rounds/NNN/` next to the model. Under 1 s. |
 | `forge preview model.glsl --close X,Y,Z,R` | same round | Also renders a close-up centred on a point, framing radius R. Add `,AZ,EL` to set the camera angle. Repeat `--close` for more. |
 | `forge view model.glsl -o a.png --az 120 --el 30 --at X,Y,Z,R --mode beauty` | 1 round | One image. Modes: `beauty`, `clay`, `albedo`, `normals`, `parts`, `steps`, `slice` (with `--axis x --offset 0.1`). |
@@ -126,7 +126,7 @@ Use Forge for the fast static roughout. Use `forge handoff` when the model needs
 
 ## Limits and pitfalls
 
-- **Tubes can tear in the export.** `sdPipe` and `sdCubicTube` can export in pieces even when `check` passes. Use `sdBezierSweep(p, a, b, c, d, r0, r1, 20).d` for tubes, wires and handles. See `docs/BLENDER_GAPS.md`, gap 0.
+- **Loose pieces.** `check` builds the export mesh and lists each loose piece with its centre. If a piece should be attached, move it or raise the blend width. If many tiny pieces follow one shape, its distance is wrong there: test it with `forge probe --point`.
 - GLSL has no recursion and no dynamic arrays. Write float literals with a decimal point (`1.0`, not `1`).
 - **Warps stretch distance.** After a twist, bend, noise displacement or non-uniform scale, multiply that part's distance by about 0.6 to 0.8. The check reports this as "distance grows too fast".
 - **Smooth joins add volume** where three or more parts meet. Use a smaller width or `fFillet`.
