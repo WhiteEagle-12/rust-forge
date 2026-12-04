@@ -123,7 +123,7 @@ enum Cmd {
         /// Also export a quad-dominant .obj + .mtl + PBR maps alongside the GLB
         #[arg(long)]
         quads: bool,
-        /// Bind external PNG decal/heightmap slot (e.g. --decal 0=crest.png); repeat up to 4
+        /// Bind external PNG/JPEG decal/heightmap slot (e.g. --decal 0=crest.png); repeat up to 12
         #[arg(long)]
         decal: Vec<String>,
         /// Largest shape error in mm, in place of --quality. Forge uses as few triangles as this allows, up to --tris

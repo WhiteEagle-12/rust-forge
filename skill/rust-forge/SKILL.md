@@ -1,48 +1,44 @@
 ---
 name: rust-forge
-description: Build, sculpt, and export 3D models in code using Rust Forge (GPU SDF engine, ~100x-300x faster per preview than Blender) with adaptive low-poly GLB/LOD/quad export and one-command Blender handoff. Use for creating or roughing out 3D props, weapons, armor, relics, architecture, hard-surface assets, statues, or organic creature/character base meshes, or whenever asked for Rust Forge or SDF modeling. Hand off to Blender via `forge handoff` once Forge finishes what it can do if the task needs rigging, animation, hair/fur strands, cloth/physics simulation, or paper-thin sheets.
+description: Build, texture, and export static 3D models in GLSL SDF with Rust Forge (GPU preview, low-poly GLB/LOD/quad export, Blender handoff). Use for 3D props, weapons, armor, relics, architecture, statues, or organic base meshes, or when asked for Rust Forge or SDF modeling.
 ---
 
 # Rust Forge
 
-Rust Forge turns one GLSL SDF file (`model.glsl`) into a 3D model on the GPU with sub-second 9-view previews (~0.25–0.75 s on an RTX 5070), automated geometry checks, exact millimeter surface probing, and clean game-ready `.glb` / `.obj` / `.blend` exports.
-
-## Binary & library
-
 - **Binary:** `FORGE_ROOT/forge-rs/target/release/forge`
-- **Library:** `FORGE_ROOT/lib` (pass `--lib FORGE_ROOT/lib` or set `FORGE_LIB`)
-- Run `forge --help` or `forge <cmd> --help` for full flags.
+- **Library:** `FORGE_ROOT/lib` (`--lib` or `FORGE_LIB` if running outside the repo)
+- Run `forge <cmd> --help` for exact flags.
 
-## Core workflow
+## Workflow
 
-1. **Write `model.glsl`** (Y-up, +Z front, units in metres, base at `y = 0`).
-   - Declare `const vec3 BOUNDS_MIN = vec3(...);`, `const vec3 BOUNDS_MAX = vec3(...);`, and `Field map(vec3 p)` (optional `void finish(vec3 p, Surf s, inout Material m)` and `float bump(vec3 p, Material m)`).
-   - Tag distinct parts with `// @part N name` and `withPart(m, float(N))`. **Always give thin or intricate features (bars, straps, rings, teeth, claws, rivets) their own `@part`** so curvature-aware QEM remeshing preserves their sharpness.
-2. **Check & probe (free, ~0.01–2 s):**
-   - `forge check model.glsl` — compiles, checks bounds, floating pieces, and distance gradient health, and pre-warms the preview shader in the background daemon.
-   - `forge probe model.glsl --drop X,Z` / `--ray X,Y,Z,DX,DY,DZ` / `--point X,Y,Z` — returns exact millimeter surface hit, normal, signed distance, and part ID. Use this instead of guessing coordinates to seat sub-parts flush with zero floating or intersection.
-3. **Preview (~0.25–0.75 s after `check`):** A preview is fast, but each image you read costs tokens. Make all the edits you planned, then preview once to check them. Stop when the model meets the brief. Do not preview or polish more because previews are fast.
-   - `forge preview model.glsl [--close X,Y,Z,R[,AZ,EL]]` — renders a labelled 9-view Cycles-matched sheet (hero, front, right, back left, top, two clay views, front left, parts) plus close-ups into `rounds/NNN/`. Negative coordinates work directly. Open every image with the Read tool before editing.
-   - `forge view model.glsl -o v.png --mode beauty|clay|albedo|normals|parts|steps|slice [--axis x|y|z --offset 0.0]`
-4. **Export game-ready assets or hand off to Blender:**
-   - **Static game asset / LODs:** `forge game model.glsl -o model.glb [--quality background|prop|hero] [--tris N] [--lods 20000,8000,2000] [--quads]` — sparse GPU dual contouring, part-preserving QEM remesh, MikkTSpace UVs, baked PBR + AO + Clearcoat/Sheen/Transmission/Emission maps. The shape sets the triangle count; use `--quality hero --tex 4096` for close-ups.
-   - **Blender handoff:** `forge handoff model.glsl -o model.blend --quads [--quadriflow 15000]` — exports clean quad-dominant mesh + baked PBR maps and saves a Blender `.blend` with named objects, base at `z = 0`, and wired Principled BSDF materials.
+1. **Author `model.glsl`** (Y-up, +Z front, metres, base at `y = 0`).
+   - Define `const vec3 BOUNDS_MIN`, `const vec3 BOUNDS_MAX`, and `Field map(vec3 p)` (optional `finish(vec3 p, Surf s, inout Material m)` and `bump(vec3 p, Material m)`).
+   - Tag every distinct material or thin/intricate feature (straps, bars, rings, finials, rivets) with `// @part N name` and `withPart(m, float(N))` so QEM remeshing preserves it and per-part atlases give it dedicated texels.
+   - **Textures over hand-coded noise:** Bind up to 12 PNG/JPEG images with `// @tex 0..11 path` (seamless repeating) or `// @decal 0..11 path` (clamped sticker). Sample with `sampleTexTriplanar`, `sampleTexBox`, `applyPbrTriplanar`, and 1-line `bumpTexTriplanar`, then layer analytic `s.edge`, `s.crease`, `s.occ`, and `moss` on top.
+   - **Daylight-safe glow:** Use `mGlow(srgb, strength)` or `withEmit(m, srgb, strength)` (independent `emitColor`) so emissive surfaces stay saturated under bright sun/sky instead of washing out.
 
-## What Rust Forge cannot do — hand off to Blender
+2. **Check and probe before rendering.**
+   - `forge check model.glsl` verifies compile, bounds, gradient health, loose pieces, and exact mesh span.
+   - `forge probe model.glsl --drop|--ray|--point` returns exact surface hits, normals, and part IDs — use it to seat sub-parts flush instead of guessing coordinates.
 
-**Rule:** Do all static modeling, roughout, proportions, anatomy, hard-surface detail, booleans, fillets, decals, scatter, and procedural materials in Rust Forge first, because each check is 100×+ faster than in Blender. **As soon as you finish what Forge can do, run `forge handoff` and move into Blender** if the task requires any of the following:
+3. **Preview fast — never export in an edit loop.**
+   - Batch planned edits, then preview once; stop once the model meets the brief. Every image read costs tokens, so don't over-polish just because previews are sub-second.
+   - Use `forge preview model.glsl` for a 9-view studio sheet (add `--close` for details), or `forge view model.glsl -o out.png` for a single shot (writes directly to `-o`).
+   - When matching a target image or outdoor/custom rig, iterate with `forge view --light outdoor --res WxH --lens MM --margin F --compare target.png` instead of running full GLB exports and Blender renders.
 
-- **Rigging, skinning, weight painting, shape keys, and skeletal animation** (armatures, IK, walk/combat cycles, `.canim`, `motion-loop`).
-  - *Prep before handoff:* sculpt characters/creatures in a clean neutral **A-pose or T-pose** with separated limbs and fingers so volumetric meshing does not fuse them, and put rigid attachments (weapons, pauldrons, eyes, armor plates) in separate `@part`s.
-- **Animation-ready quad edge loops** around deforming joints, eyes, and mouths (use `--quads` / `--quadriflow` as a starting mesh, then refine topology in Blender if needed).
-- **Geometric hair, fur strands, or particle grooming** (Forge excels at sculpted fur clumps, sheen, and directional fur bump; real fluffy strand hair or fur cards belong in Blender).
-- **Physics & simulation** (cloth draping for capes/banners/robes, rigid-body piles, soft bodies, fluids, smoke).
-- **Paper-thin / zero-thickness open sheets** (thin cloth, capes, feathers, leaves, flower petals thinner than ~2 mesh cells, ~1.5 mm at `--res 512`).
-- **Interactive viewport sculpting, hand-painted UV textures, or multi-bounce path-traced caustics/volumetrics.**
+4. **Export (`forge game` / `forge mesh`).**
+   - `--atlas auto` (default) uses one atlas for small props and per-part atlases + named glTF materials whenever a single atlas would exceed 4 mm/texel.
+   - Add `--displace <scale>` when `bump()` should shape the real silhouette, `--bake-ao <0..1>` for renderers like Cycles that ignore glTF `occlusionTexture`, and `--alpha-glass` for engines that ignore `KHR_materials_transmission`.
 
-## Full references (read when needed)
+## Hand off to Blender
 
-- Modeling guide, directives (`// @part`, `// @decal`, `// @scatter`), and pitfalls: `FORGE_ROOT/docs/GUIDE.md`
-- Complete SDF primitives, organic sculpting, shrinkwrap/loft/lattice/sweep/glyphs, materials, and bump functions: `FORGE_ROOT/docs/REFERENCE.md`
-- What Blender can do that Forge cannot: `FORGE_ROOT/docs/BLENDER_GAPS.md`
-- Worked example: `FORGE_ROOT/examples/raygun/model.glsl`
+Finish static forms, booleans, fillets, scatter, and textures in Forge, then run `forge handoff model.glsl -o model.blend` (with `--quads` / `--quadriflow` as needed) when the task needs:
+- Rigging, skinning, shape keys, skeletal animation, or animation-ready quad edge loops (sculpt characters in neutral A/T-pose with separated limbs and rigid attachments in separate `@part`s).
+- Strand hair/fur grooming, cloth/rigid/fluid physics, paper-thin open sheets (< 2 mesh cells), or interactive sculpting/caustics.
+
+## Look up the rest
+
+- Modeling workflow, directives (`@part`, `@tex`, `@decal`, `@scatter`, `@detail`), pitfalls → `FORGE_ROOT/docs/GUIDE.md`
+- SDF primitives, warps, materials, texture & bump helpers → `FORGE_ROOT/docs/REFERENCE.md`
+- Remaining Forge vs. Blender limits → `FORGE_ROOT/docs/BLENDER_GAPS.md`
+- Worked example → `FORGE_ROOT/examples/raygun/model.glsl`
