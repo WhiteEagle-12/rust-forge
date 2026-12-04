@@ -1,0 +1,1713 @@
+//! Curvature- and part-preserving QEM decimation, exact hard-edge normal splitting,
+//! xatlas UV unwrapping and MikkTSpace tangents.
+//!
+//! # UV and tangent convention (shared with `bake.rs` and `glb.rs`)
+//!
+//! * `GameMesh::uv` is OpenGL style: `u` grows to the right of the image and `v` grows
+//!   toward the **top** of the image (`v = 0` is the bottom row). `BakedMaps` stores row 0
+//!   as the top of the image, so texel row `y` holds `v = 1 - (y + 0.5) / size`.
+//! * `glb.rs` writes `TEXCOORD_0 = (u, 1 - v)`, which is the glTF convention
+//!   (`v_gltf = 0` is the top row). Both describe the same texel for every vertex.
+//! * MikkTSpace runs on the OpenGL UVs `(u, v)`. So, per vertex:
+//!   `T = tan.xyz` points along `+u` (image right), and
+//!   `B = cross(N, T) * tan.w` points along `+v` (image **up**).
+//!   This is the glTF 2.0 tangent basis: glTF normal maps are "+X right, +Y up" in the
+//!   image, and its spec defines `bitangent = cross(normal, tangent.xyz) * tangent.w`.
+//!   It is also Blender Cycles' basis (Blender UVs are OpenGL style).
+//!   Feeding MikkTSpace the flipped `(u, 1 - v)` would negate `w` and invert the green channel.
+//! * The baker must encode a world-space normal `n` as
+//!   `ts = (dot(n, T), dot(n, B), dot(n, N))`, with `N` and `T` interpolated across the
+//!   triangle, then re-normalized, `T` re-orthogonalized against `N`
+//!   (`T = normalize(T - N * dot(N, T))`), and `B = cross(N, T) * sign(tan.w)`.
+//!   This is the "per-pixel" MikkTSpace variant that Blender and glTF viewers decode.
+
+use crate::mesh_types::{DenseMesh, GameMesh, PolyFace, QuadMesh};
+use anyhow::{Result, bail, ensure};
+use rayon::prelude::*;
+use std::cmp::Ordering;
+use std::collections::HashMap;
+
+// ---------------------------------------------------------------------------------------------
+// Small f64 vector helpers
+// ---------------------------------------------------------------------------------------------
+
+type V3 = [f64; 3];
+
+#[inline]
+fn sub(a: V3, b: V3) -> V3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+#[inline]
+fn add(a: V3, b: V3) -> V3 {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+#[inline]
+fn scale(a: V3, s: f64) -> V3 {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+#[inline]
+fn dot(a: V3, b: V3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+#[inline]
+fn cross(a: V3, b: V3) -> V3 {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+#[inline]
+fn len(a: V3) -> f64 {
+    dot(a, a).sqrt()
+}
+#[inline]
+fn unit(a: V3) -> V3 {
+    let l = len(a);
+    if l > 0.0 { scale(a, 1.0 / l) } else { [0.0; 3] }
+}
+#[inline]
+fn to64(p: [f32; 3]) -> V3 {
+    [p[0] as f64, p[1] as f64, p[2] as f64]
+}
+
+// ---------------------------------------------------------------------------------------------
+// Quadrics
+// ---------------------------------------------------------------------------------------------
+
+/// Symmetric 4x4 quadric, upper triangle: a2 ab ac ad b2 bc bd c2 cd d2.
+type Quadric = [f64; 10];
+
+#[inline]
+fn plane_quadric(n: V3, d: f64, w: f64) -> Quadric {
+    let [a, b, c] = n;
+    [
+        w * a * a,
+        w * a * b,
+        w * a * c,
+        w * a * d,
+        w * b * b,
+        w * b * c,
+        w * b * d,
+        w * c * c,
+        w * c * d,
+        w * d * d,
+    ]
+}
+
+#[inline]
+fn q_add(a: &mut Quadric, b: &Quadric) {
+    for i in 0..10 {
+        a[i] += b[i];
+    }
+}
+
+#[inline]
+fn q_sum(a: &Quadric, b: &Quadric) -> Quadric {
+    let mut r = *a;
+    q_add(&mut r, b);
+    r
+}
+
+#[inline]
+fn q_eval(q: &Quadric, p: V3) -> f64 {
+    let [x, y, z] = p;
+    q[0] * x * x
+        + 2.0 * q[1] * x * y
+        + 2.0 * q[2] * x * z
+        + 2.0 * q[3] * x
+        + q[4] * y * y
+        + 2.0 * q[5] * y * z
+        + 2.0 * q[6] * y
+        + q[7] * z * z
+        + 2.0 * q[8] * z
+        + q[9]
+}
+
+/// Position that minimises the quadric, or `None` if the 3x3 system is ill-conditioned
+/// (flat regions and single creases have a rank-deficient system).
+fn q_optimal(q: &Quadric) -> Option<V3> {
+    let (a, b, c, d, e, f) = (q[0], q[1], q[2], q[4], q[5], q[7]);
+    // | a b c |
+    // | b d e |
+    // | c e f |
+    let c00 = d * f - e * e;
+    let c01 = c * e - b * f;
+    let c02 = b * e - c * d;
+    let det = a * c00 + b * c01 + c * c02;
+    let mag = a.abs().max(d.abs()).max(f.abs()).max(b.abs()).max(c.abs()).max(e.abs());
+    if !(det.abs() > 1e-9 * mag * mag * mag) {
+        return None;
+    }
+    let c11 = a * f - c * c;
+    let c12 = b * c - a * e;
+    let c22 = a * d - b * b;
+    let r = [-q[3], -q[6], -q[8]];
+    let inv = 1.0 / det;
+    let p = [
+        (c00 * r[0] + c01 * r[1] + c02 * r[2]) * inv,
+        (c01 * r[0] + c11 * r[1] + c12 * r[2]) * inv,
+        (c02 * r[0] + c12 * r[1] + c22 * r[2]) * inv,
+    ];
+    p.iter().all(|v| v.is_finite()).then_some(p)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Decimation
+// ---------------------------------------------------------------------------------------------
+
+/// Weight of the planes that hold part, glass and open borders in place.
+const BOUNDARY_WEIGHT: f64 = 100.0;
+/// Weight of the planes that keep sharp creases crisp.
+const CREASE_WEIGHT: f64 = 4.0;
+/// Dihedral angle above which an edge is a sharp crease.
+const CREASE_ANGLE_DEG: f64 = 35.0;
+/// A collapse is rejected when a triangle normal turns further than this (cosine).
+const MIN_NORMAL_DOT: f64 = 0.25;
+/// Largest cost multiplier a small, detailed part can get.
+const MAX_PART_SCALE: f64 = 1.0e6;
+
+/// Vertex flags.
+const F_BOUNDARY: u8 = 1;
+const F_PINNED: u8 = 2;
+
+/// Only `PartScaled` is used in production. `Uniform` turns off the per-part cost scaling,
+/// which reproduces the old uniform QEM fault so the tests can show the difference.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Weighting {
+    PartScaled,
+    #[cfg(test)]
+    Uniform,
+}
+
+/// Planned collapse: `rem` merges into `keep`, and `keep` moves to `p`.
+struct Plan {
+    cost: f64,
+    keep: u32,
+    rem: u32,
+    p: V3,
+}
+
+struct Decimator {
+    pos: Vec<V3>,
+    q: Vec<Quadric>,
+    flags: Vec<u8>,
+    v_alive: Vec<bool>,
+    tris: Vec<[u32; 3]>,
+    t_alive: Vec<bool>,
+    label: Vec<u32>,
+    // Vertex -> triangle adjacency stored in one pool. Lists may hold dead triangles.
+    adj_start: Vec<u32>,
+    adj_len: Vec<u32>,
+    adj_cap: Vec<u32>,
+    pool: Vec<u32>,
+    live_tris: usize,
+    // Scratch buffers reused for every collapse.
+    s_tris: Vec<u32>,
+    s_na: Vec<u32>,
+    s_nb: Vec<u32>,
+}
+
+impl Decimator {
+    fn adj(&self, v: u32) -> &[u32] {
+        let s = self.adj_start[v as usize] as usize;
+        &self.pool[s..s + self.adj_len[v as usize] as usize]
+    }
+
+    /// Chooses which vertex survives and where it goes. Pure: reads only flags and quadrics.
+    fn plan(&self, a: u32, b: u32) -> Option<Plan> {
+        let (fa, fb) = (self.flags[a as usize], self.flags[b as usize]);
+        let (pa, pb) = (self.pos[a as usize], self.pos[b as usize]);
+        let q = q_sum(&self.q[a as usize], &self.q[b as usize]);
+        let fixed = |keep: u32, rem: u32, p: V3| Some(Plan { cost: q_eval(&q, p).max(0.0), keep, rem, p });
+        if fa & F_PINNED != 0 && fb & F_PINNED != 0 {
+            return None;
+        }
+        if fa & F_PINNED != 0 || (fa & F_BOUNDARY != 0 && fb & F_BOUNDARY == 0) {
+            return fixed(a, b, pa);
+        }
+        if fb & F_PINNED != 0 || (fb & F_BOUNDARY != 0 && fa & F_BOUNDARY == 0) {
+            return fixed(b, a, pb);
+        }
+        // Free placement: optimal point if well-posed and near the edge, else best of a, b, midpoint.
+        let mid = scale(add(pa, pb), 0.5);
+        let mut best = (q_eval(&q, pa), pa);
+        for p in [pb, mid] {
+            let c = q_eval(&q, p);
+            if c < best.0 {
+                best = (c, p);
+            }
+        }
+        if let Some(p) = q_optimal(&q) {
+            let pad = 0.25 * len(sub(pa, pb)) + 1e-12;
+            let inside = (0..3).all(|k| p[k] >= pa[k].min(pb[k]) - pad && p[k] <= pa[k].max(pb[k]) + pad);
+            let c = q_eval(&q, p);
+            if inside && c < best.0 {
+                best = (c, p);
+            }
+        }
+        Some(Plan { cost: best.0.max(0.0), keep: a, rem: b, p: best.1 })
+    }
+
+    /// Writes the list `items` as the adjacency of `v`, reusing `v`'s or `spare`'s slot when it fits.
+    fn set_adj(&mut self, v: u32, spare: u32, items: &[u32]) {
+        let n = items.len() as u32;
+        let (vi, si) = (v as usize, spare as usize);
+        if n <= self.adj_cap[vi] {
+        } else if n <= self.adj_cap[si] {
+            self.adj_start[vi] = self.adj_start[si];
+            self.adj_cap[vi] = self.adj_cap[si];
+            self.adj_cap[si] = 0;
+            self.adj_len[si] = 0;
+        } else {
+            let cap = n + n / 2 + 2;
+            self.adj_start[vi] = self.pool.len() as u32;
+            self.adj_cap[vi] = cap;
+            self.pool.resize(self.pool.len() + cap as usize, 0);
+        }
+        let s = self.adj_start[vi] as usize;
+        self.pool[s..s + n as usize].copy_from_slice(items);
+        self.adj_len[vi] = n;
+    }
+
+    /// Tries the collapse of edge (a, b). If it was applied, returns the surviving vertex.
+    fn collapse(&mut self, a: u32, b: u32) -> Option<u32> {
+        let Plan { keep, rem, p, .. } = self.plan(a, b)?;
+
+        // Live triangles around the edge; shared ones contain both a and b.
+        let mut tris = std::mem::take(&mut self.s_tris);
+        tris.clear();
+        let mut shared = [u32::MAX; 2];
+        let mut n_shared = 0usize;
+        let mut shared_labels_differ = false;
+        for &v in &[keep, rem] {
+            for &t in self.adj(v) {
+                if !self.t_alive[t as usize] {
+                    continue;
+                }
+                let tri = self.tris[t as usize];
+                let has_keep = tri.contains(&keep);
+                let has_rem = tri.contains(&rem);
+                if has_keep && has_rem {
+                    if v == keep {
+                        if n_shared < 2 {
+                            shared[n_shared] = t;
+                        }
+                        n_shared += 1;
+                    }
+                } else {
+                    tris.push(t);
+                }
+            }
+        }
+        let fail = |s: &mut Self, tris: Vec<u32>| {
+            s.s_tris = tris;
+            None
+        };
+        if n_shared == 0 || n_shared > 2 {
+            return fail(self, tris);
+        }
+        if n_shared == 2 {
+            shared_labels_differ = self.label[shared[0] as usize] != self.label[shared[1] as usize];
+        }
+        let edge_is_boundary = n_shared == 1 || shared_labels_differ;
+        let both_boundary =
+            self.flags[keep as usize] & F_BOUNDARY != 0 && self.flags[rem as usize] & F_BOUNDARY != 0;
+        if both_boundary && !edge_is_boundary {
+            return fail(self, tris);
+        }
+
+        // Link condition: the only common neighbours are the apexes of the shared triangles.
+        let mut na = std::mem::take(&mut self.s_na);
+        let mut nb = std::mem::take(&mut self.s_nb);
+        for (v, out) in [(keep, &mut na), (rem, &mut nb)] {
+            out.clear();
+            for &t in self.adj(v) {
+                if self.t_alive[t as usize] {
+                    out.extend(self.tris[t as usize].iter().copied().filter(|&x| x != keep && x != rem));
+                }
+            }
+            out.sort_unstable();
+            out.dedup();
+        }
+        let common = {
+            let (mut i, mut j, mut c) = (0, 0, 0);
+            while i < na.len() && j < nb.len() {
+                match na[i].cmp(&nb[j]) {
+                    Ordering::Less => i += 1,
+                    Ordering::Greater => j += 1,
+                    Ordering::Equal => {
+                        c += 1;
+                        i += 1;
+                        j += 1;
+                    }
+                }
+            }
+            c
+        };
+        self.s_na = na;
+        self.s_nb = nb;
+        if common != n_shared {
+            return fail(self, tris);
+        }
+        // An apex with three triangles or fewer would fold into a doubled triangle.
+        for &t in &shared[..n_shared] {
+            let apex = self.tris[t as usize].iter().copied().find(|&x| x != keep && x != rem).unwrap();
+            let live = self.adj(apex).iter().filter(|&&f| self.t_alive[f as usize]).count();
+            if live <= 3 {
+                return fail(self, tris);
+            }
+        }
+
+        // Geometry: no flipped or collapsed triangles.
+        for &t in &tris {
+            let tri = self.tris[t as usize];
+            let old = [self.pos[tri[0] as usize], self.pos[tri[1] as usize], self.pos[tri[2] as usize]];
+            let mut new = old;
+            for k in 0..3 {
+                if tri[k] == keep || tri[k] == rem {
+                    new[k] = p;
+                }
+            }
+            let n0 = cross(sub(old[1], old[0]), sub(old[2], old[0]));
+            let n1 = cross(sub(new[1], new[0]), sub(new[2], new[0]));
+            let e2 = dot(sub(new[1], new[0]), sub(new[1], new[0]))
+                .max(dot(sub(new[2], new[1]), sub(new[2], new[1])))
+                .max(dot(sub(new[0], new[2]), sub(new[0], new[2])));
+            let l1 = len(n1);
+            if !(l1 > 1e-7 * e2) {
+                return fail(self, tris);
+            }
+            let l0 = len(n0);
+            if l0 > 0.0 && dot(n0, n1) < MIN_NORMAL_DOT * l0 * l1 {
+                return fail(self, tris);
+            }
+        }
+
+        // Apply.
+        let (ki, ri) = (keep as usize, rem as usize);
+        self.pos[ki] = p;
+        let qr = self.q[ri];
+        q_add(&mut self.q[ki], &qr);
+        self.flags[ki] |= self.flags[ri] & F_BOUNDARY;
+        for &t in &shared[..n_shared] {
+            self.t_alive[t as usize] = false;
+            // Keep the apex's list free of dead triangles.
+            let apex = self.tris[t as usize].iter().copied().find(|&x| x != keep && x != rem).unwrap();
+            let (s0, n) = (self.adj_start[apex as usize] as usize, self.adj_len[apex as usize] as usize);
+            if let Some(i) = self.pool[s0..s0 + n].iter().position(|&f| f == t) {
+                self.pool.swap(s0 + i, s0 + n - 1);
+                self.adj_len[apex as usize] -= 1;
+            }
+        }
+        self.live_tris -= n_shared;
+        for &t in &tris {
+            for x in self.tris[t as usize].iter_mut() {
+                if *x == rem {
+                    *x = keep;
+                }
+            }
+        }
+        tris.sort_unstable();
+        tris.dedup();
+        self.set_adj(keep, rem, &tris);
+        self.adj_len[ri] = 0;
+        self.v_alive[ri] = false;
+        self.s_tris = tris;
+        Some(keep)
+    }
+
+    /// All live, unique edges.
+    fn live_edges(&self) -> Vec<(u32, u32)> {
+        let mut e: Vec<u64> = Vec::with_capacity(self.live_tris * 3);
+        for (t, tri) in self.tris.iter().enumerate() {
+            if self.t_alive[t] {
+                for k in 0..3 {
+                    let (i, j) = (tri[k], tri[(k + 1) % 3]);
+                    e.push(((i.min(j) as u64) << 32) | i.max(j) as u64);
+                }
+            }
+        }
+        e.par_sort_unstable();
+        e.dedup();
+        e.into_iter().map(|k| ((k >> 32) as u32, k as u32)).collect()
+    }
+
+}
+
+/// Decimates `mesh` to about `target_tris` triangles with a Garland-Heckbert quadric simplifier
+/// tuned for hard-surface models made of many parts.
+///
+/// * Face planes have unit normals and a weight of `sqrt(area) / mean(sqrt(area))` clamped to
+///   `[0.35, 3.0]`, so tiny triangles on thin bars still count.
+/// * Part, glass and open borders get perpendicular planes (weight 100) and stay on their curve.
+///   A border vertex never moves onto an interior position, and two border vertices only merge
+///   along a border edge. Border corners (a turn over 35°, or not exactly two border edges) and
+///   non-manifold vertices never move.
+/// * Edges with a dihedral angle over 35° get crease planes (weight 4).
+/// * Every quadric of a part is scaled by `(density / density_of_largest_part)^2`, clamped to
+///   `[1, 1e6]`, where `density = (sum(dihedral * edge length) + 0.25 * sqrt(area)) / area`.
+///   Density is about `1 / feature radius`, so each part's error is measured relative to its own
+///   feature size: guard bars, wing nuts and rivets keep their shape while big smooth shells
+///   take most of the collapses.
+/// * Collapses that flip a triangle (normal turns by more than ~75°), make a zero-area
+///   triangle, or pinch the surface (link condition) are rejected.
+///
+/// Returns compacted `(verts, tris, tri_parts, tri_glass)`.
+pub fn decimate_part_preserving(
+    mesh: &DenseMesh,
+    target_tris: usize,
+) -> (Vec<[f32; 3]>, Vec<[u32; 3]>, Vec<i32>, Vec<bool>) {
+    decimate_impl(mesh, target_tris, Weighting::PartScaled)
+}
+
+fn decimate_impl(
+    mesh: &DenseMesh,
+    target_tris: usize,
+    weighting: Weighting,
+) -> (Vec<[f32; 3]>, Vec<[u32; 3]>, Vec<i32>, Vec<bool>) {
+    let nv = mesh.verts.len();
+    let nt = mesh.tris.len();
+    assert_eq!(mesh.tri_parts.len(), nt, "tri_parts length must match tris");
+    assert_eq!(mesh.tri_glass.len(), nt, "tri_glass length must match tris");
+
+    let pos: Vec<V3> = mesh.verts.par_iter().map(|&p| to64(p)).collect();
+    let t_alive: Vec<bool> = mesh
+        .tris
+        .iter()
+        .map(|t| {
+            t.iter().all(|&i| (i as usize) < nv) && t[0] != t[1] && t[1] != t[2] && t[0] != t[2]
+        })
+        .collect();
+
+    // Labels (part, glass) and part indices.
+    let mut part_ids: Vec<i32> = mesh.tri_parts.clone();
+    part_ids.par_sort_unstable();
+    part_ids.dedup();
+    let part_index = |p: i32| part_ids.binary_search(&p).unwrap();
+    let tri_part_idx: Vec<u32> = mesh.tri_parts.par_iter().map(|&p| part_index(p) as u32).collect();
+    let label: Vec<u32> =
+        (0..nt).map(|t| tri_part_idx[t] * 2 + mesh.tri_glass[t] as u32).collect();
+
+    // Face normals (unit) and areas.
+    let (fnrm, farea): (Vec<V3>, Vec<f64>) = mesh
+        .tris
+        .par_iter()
+        .zip(t_alive.par_iter())
+        .map(|(t, &alive)| {
+            if !alive {
+                return ([0.0; 3], 0.0);
+            }
+            let c = cross(sub(pos[t[1] as usize], pos[t[0] as usize]), sub(pos[t[2] as usize], pos[t[0] as usize]));
+            let l = len(c);
+            if l > 0.0 && l.is_finite() { (scale(c, 1.0 / l), 0.5 * l) } else { ([0.0; 3], 0.0) }
+        })
+        .unzip();
+
+    // Edge -> faces, sorted by edge key.
+    let mut ek: Vec<(u64, u32)> = mesh
+        .tris
+        .par_iter()
+        .enumerate()
+        .filter(|(t, _)| t_alive[*t])
+        .flat_map_iter(|(t, tri)| {
+            (0..3).map(move |k| {
+                let (i, j) = (tri[k], tri[(k + 1) % 3]);
+                (((i.min(j) as u64) << 32) | i.max(j) as u64, t as u32)
+            })
+        })
+        .collect();
+    ek.par_sort_unstable_by_key(|e| e.0);
+    let runs: Vec<(usize, usize)> = {
+        let mut r = Vec::with_capacity(ek.len() / 2 + 1);
+        let mut s = 0;
+        for i in 1..=ek.len() {
+            if i == ek.len() || ek[i].0 != ek[s].0 {
+                r.push((s, i));
+                s = i;
+            }
+        }
+        r
+    };
+    let edge_ends = |key: u64| ((key >> 32) as usize, (key & 0xffff_ffff) as usize);
+
+    // Per-part area and integrated curvature (dihedral angle x edge length).
+    let np = part_ids.len();
+    let mut part_area = vec![0.0f64; np];
+    for t in 0..nt {
+        part_area[tri_part_idx[t] as usize] += farea[t];
+    }
+    let part_curv = runs
+        .par_iter()
+        .fold(
+            || vec![0.0f64; np],
+            |mut acc, &(s, e)| {
+                if e - s == 2 {
+                    let (i, j) = edge_ends(ek[s].0);
+                    let (t0, t1) = (ek[s].1 as usize, ek[s + 1].1 as usize);
+                    let w = 0.5 * dot(fnrm[t0], fnrm[t1]).clamp(-1.0, 1.0).acos() * len(sub(pos[i], pos[j]));
+                    acc[tri_part_idx[t0] as usize] += w;
+                    acc[tri_part_idx[t1] as usize] += w;
+                }
+                acc
+            },
+        )
+        .reduce(|| vec![0.0f64; np], |a, b| a.iter().zip(&b).map(|(x, y)| x + y).collect());
+    // Quadric error is an absolute squared distance, so a 4 mm bar looks free next to a 1 m dome.
+    // Curvature per unit area is about 1 / (feature radius): a cylinder of radius r turns by 2*pi
+    // over a circumference of 2*pi*r. Scaling a part's quadrics by the square of its curvature
+    // density (relative to the largest part) makes its error relative to its own feature size.
+    // The sqrt(area) term gives flat parts a size floor.
+    let ref_part = (0..np).max_by(|&a, &b| part_area[a].total_cmp(&part_area[b]));
+    let density: Vec<f64> = (0..np)
+        .map(|p| {
+            let a = part_area[p].max(1e-30);
+            (part_curv[p] + 0.25 * a.sqrt()) / a
+        })
+        .collect();
+    let part_scale: Vec<f64> = match ref_part {
+        Some(r) => (0..np)
+            .map(|p| match weighting {
+                Weighting::PartScaled => (density[p] / density[r]).powi(2).clamp(1.0, MAX_PART_SCALE),
+                #[cfg(test)]
+                Weighting::Uniform => 1.0,
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+
+    // Vertex -> triangle adjacency (CSR in one pool).
+    let mut adj_len = vec![0u32; nv];
+    for (t, tri) in mesh.tris.iter().enumerate() {
+        if t_alive[t] {
+            for &v in tri {
+                adj_len[v as usize] += 1;
+            }
+        }
+    }
+    let mut adj_start = vec![0u32; nv];
+    let mut acc = 0u32;
+    for v in 0..nv {
+        adj_start[v] = acc;
+        acc += adj_len[v];
+    }
+    let mut pool = vec![0u32; acc as usize];
+    let mut fill = adj_start.clone();
+    for (t, tri) in mesh.tris.iter().enumerate() {
+        if t_alive[t] {
+            for &v in tri {
+                pool[fill[v as usize] as usize] = t as u32;
+                fill[v as usize] += 1;
+            }
+        }
+    }
+    // Face quadrics, gathered per vertex in parallel.
+    let n_faces = farea.iter().filter(|&&a| a > 0.0).count().max(1);
+    let mean_sqrt_area = farea.par_iter().map(|a| a.sqrt()).sum::<f64>() / n_faces as f64;
+    let mut q: Vec<Quadric> = (0..nv)
+        .into_par_iter()
+        .map(|v| {
+            let s = adj_start[v] as usize;
+            let mut acc = [0.0f64; 10];
+            for &t in &pool[s..s + adj_len[v] as usize] {
+                let t = t as usize;
+                if farea[t] > 0.0 {
+                    let n = fnrm[t];
+                    let w = (farea[t].sqrt() / mean_sqrt_area).clamp(0.35, 3.0) * part_scale[tri_part_idx[t] as usize];
+                    q_add(&mut acc, &plane_quadric(n, -dot(n, pos[mesh.tris[t][0] as usize]), w));
+                }
+            }
+            acc
+        })
+        .collect();
+
+    // Border, crease and non-manifold handling.
+    let mut flags = vec![0u8; nv];
+    let mut bcount = vec![0u8; nv];
+    // First two border neighbours of each vertex.
+    let mut bnb = vec![[u32::MAX; 2]; nv];
+    let note = |bnb: &mut Vec<[u32; 2]>, bcount: &mut Vec<u8>, i: usize, j: usize| {
+        for (a, b) in [(i, j), (j, i)] {
+            if (bcount[a] as usize) < 2 {
+                bnb[a][bcount[a] as usize] = b as u32;
+            }
+            bcount[a] = bcount[a].saturating_add(1);
+        }
+    };
+    let crease_cos = CREASE_ANGLE_DEG.to_radians().cos();
+    let edge_plane = |q: &mut Vec<Quadric>, i: usize, j: usize, t: usize, w: f64| {
+        if farea[t] <= 0.0 {
+            return;
+        }
+        let n = unit(cross(sub(pos[j], pos[i]), fnrm[t]));
+        if len(n) == 0.0 {
+            return;
+        }
+        let pq = plane_quadric(n, -dot(n, pos[i]), w * part_scale[tri_part_idx[t] as usize]);
+        q_add(&mut q[i], &pq);
+        q_add(&mut q[j], &pq);
+    };
+    for &(s, e) in &runs {
+        let (i, j) = edge_ends(ek[s].0);
+        match e - s {
+            1 => {
+                edge_plane(&mut q, i, j, ek[s].1 as usize, BOUNDARY_WEIGHT);
+                flags[i] |= F_BOUNDARY;
+                flags[j] |= F_BOUNDARY;
+                note(&mut bnb, &mut bcount, i, j);
+            }
+            2 => {
+                let (t0, t1) = (ek[s].1 as usize, ek[s + 1].1 as usize);
+                if label[t0] != label[t1] {
+                    edge_plane(&mut q, i, j, t0, BOUNDARY_WEIGHT);
+                    edge_plane(&mut q, i, j, t1, BOUNDARY_WEIGHT);
+                    flags[i] |= F_BOUNDARY;
+                    flags[j] |= F_BOUNDARY;
+                    note(&mut bnb, &mut bcount, i, j);
+                } else if farea[t0] > 0.0 && farea[t1] > 0.0 && dot(fnrm[t0], fnrm[t1]) < crease_cos {
+                    edge_plane(&mut q, i, j, t0, CREASE_WEIGHT);
+                    edge_plane(&mut q, i, j, t1, CREASE_WEIGHT);
+                }
+            }
+            _ => {
+                flags[i] |= F_BOUNDARY | F_PINNED;
+                flags[j] |= F_BOUNDARY | F_PINNED;
+            }
+        }
+    }
+    for v in 0..nv {
+        // Border corners (the border turns by more than the crease angle) stay where they are.
+        let corner = bcount[v] == 2 && {
+            let [a, b] = bnb[v];
+            dot(unit(sub(pos[v], pos[a as usize])), unit(sub(pos[b as usize], pos[v]))) < crease_cos
+        };
+        if corner || (bcount[v] != 0 && bcount[v] != 2) {
+            flags[v] |= F_PINNED | F_BOUNDARY;
+        }
+    }
+    drop(ek);
+
+    let live_tris = t_alive.iter().filter(|&&a| a).count();
+
+    let mut d = Decimator {
+        pos,
+        q,
+        flags,
+        v_alive: vec![true; nv],
+        tris: mesh.tris.clone(),
+        t_alive,
+        label,
+        adj_cap: adj_len.clone(),
+        adj_start,
+        adj_len,
+        pool,
+        live_tris,
+        s_tris: Vec::new(),
+        s_na: Vec::new(),
+        s_nb: Vec::new(),
+    };
+
+    // Greedy passes (as in meshoptimizer): score every live edge in parallel, sort, then collapse
+    // the cheapest edges in order. An edge's cost depends only on its two endpoints, so after a
+    // collapse only edges at the surviving vertex have a stale cost; they wait for the next pass.
+    // `collapse` re-checks the current geometry, so the other edges stay safe to try. Each pass
+    // looks at no more edges than it needs, which keeps the order close to one global queue.
+    let mut lock = vec![0u32; nv];
+    let mut pass = 0u32;
+    while d.live_tris > target_tris {
+        pass += 1;
+        let need = (d.live_tris - target_tris).div_ceil(2);
+        let edges = d.live_edges();
+        let mut cands: Vec<(f64, u32, u32)> =
+            edges.par_iter().filter_map(|&(a, b)| d.plan(a, b).map(|pl| (pl.cost, a, b))).collect();
+        drop(edges);
+        if cands.is_empty() {
+            break;
+        }
+        let by_cost = |x: &(f64, u32, u32), y: &(f64, u32, u32)| x.0.total_cmp(&y.0);
+        let k = need.min(cands.len());
+        if k < cands.len() {
+            cands.select_nth_unstable_by(k, by_cost);
+        }
+        cands[..k].par_sort_unstable_by(by_cost);
+        let mut done = 0usize;
+        // If every cheap edge is blocked, the rest of the list is tried before giving up.
+        for range in [0..k, k..cands.len()] {
+            if range.start == k && (done > 0 || k == cands.len()) {
+                break;
+            }
+            if range.start == k {
+                cands[k..].par_sort_unstable_by(by_cost);
+            }
+            for &(_, a, b) in &cands[range] {
+                if d.live_tris <= target_tris {
+                    break;
+                }
+                let (ai, bi) = (a as usize, b as usize);
+                if lock[ai] == pass || lock[bi] == pass || !d.v_alive[ai] || !d.v_alive[bi] {
+                    continue;
+                }
+                if let Some(keep) = d.collapse(a, b) {
+                    done += 1;
+                    lock[keep as usize] = pass;
+                }
+            }
+        }
+        if done == 0 {
+            break;
+        }
+    }
+
+    // Compact: drop dead and degenerate triangles, then unused vertices.
+    let mut remap = vec![u32::MAX; nv];
+    let mut out_v = Vec::new();
+    let mut out_t = Vec::with_capacity(d.live_tris);
+    let mut out_p = Vec::with_capacity(d.live_tris);
+    let mut out_g = Vec::with_capacity(d.live_tris);
+    for t in 0..nt {
+        if !d.t_alive[t] {
+            continue;
+        }
+        let tri = d.tris[t];
+        if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] {
+            continue;
+        }
+        let c = cross(sub(d.pos[tri[1] as usize], d.pos[tri[0] as usize]), sub(d.pos[tri[2] as usize], d.pos[tri[0] as usize]));
+        if !(len(c) > 0.0) {
+            continue;
+        }
+        let mut o = [0u32; 3];
+        for k in 0..3 {
+            let v = tri[k] as usize;
+            if remap[v] == u32::MAX {
+                remap[v] = out_v.len() as u32;
+                let p = d.pos[v];
+                out_v.push([p[0] as f32, p[1] as f32, p[2] as f32]);
+            }
+            o[k] = remap[v];
+        }
+        out_t.push(o);
+        out_p.push(mesh.tri_parts[t]);
+        out_g.push(mesh.tri_glass[t]);
+    }
+    (out_v, out_t, out_p, out_g)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Game mesh: normals, UVs, tangents
+// ---------------------------------------------------------------------------------------------
+
+struct MikkGeo<'a> {
+    pos: &'a [[f32; 3]],
+    nrm: &'a [[f32; 3]],
+    uv: &'a [[f32; 2]],
+    tris: &'a [[u32; 3]],
+    out: Vec<[f32; 4]>,
+}
+
+impl mikktspace::Geometry for MikkGeo<'_> {
+    fn num_faces(&self) -> usize {
+        self.tris.len()
+    }
+    fn num_vertices_of_face(&self, _face: usize) -> usize {
+        3
+    }
+    fn position(&self, face: usize, vert: usize) -> [f32; 3] {
+        self.pos[self.tris[face][vert] as usize]
+    }
+    fn normal(&self, face: usize, vert: usize) -> [f32; 3] {
+        self.nrm[self.tris[face][vert] as usize]
+    }
+    fn tex_coord(&self, face: usize, vert: usize) -> [f32; 2] {
+        // OpenGL UVs (v up). See the module docs for why this is the glTF-correct choice.
+        self.uv[self.tris[face][vert] as usize]
+    }
+    fn set_tangent_encoded(&mut self, tangent: [f32; 4], face: usize, vert: usize) {
+        self.out[face * 3 + vert] = tangent;
+    }
+}
+
+/// A unit tangent perpendicular to `n`, for vertices where MikkTSpace gives no direction.
+fn fallback_tangent(n: [f32; 3]) -> [f32; 4] {
+    let n = to64(n);
+    let axis = if n[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+    let t = unit(sub(axis, scale(n, dot(axis, n))));
+    [t[0] as f32, t[1] as f32, t[2] as f32, 1.0]
+}
+
+/// Builds the game mesh: exact hard-edge normal splitting, xatlas UVs, MikkTSpace tangents.
+///
+/// * Faces around a vertex share one smooth normal when they connect through shared edges whose
+///   faces differ by at most `split_angle_deg` and have the same `(part, glass)`. Normals are the
+///   area-weighted average of each smooth group; nothing is quantized.
+/// * xatlas packs one atlas of `tex_size` texels with `max(tex_size / 256, 12)` texels of padding.
+///   Hard edges and `(part, glass)` changes are chart borders.
+/// * UVs and tangents follow the convention in the module docs.
+pub fn build_game_mesh(
+    verts: &[[f32; 3]],
+    tris: &[[u32; 3]],
+    tri_parts: &[i32],
+    tri_glass: &[bool],
+    split_angle_deg: f32,
+    tex_size: u32,
+) -> Result<GameMesh> {
+    ensure!(tri_parts.len() == tris.len(), "tri_parts has {} entries for {} triangles", tri_parts.len(), tris.len());
+    ensure!(tri_glass.len() == tris.len(), "tri_glass has {} entries for {} triangles", tri_glass.len(), tris.len());
+    ensure!(tex_size >= 16, "texture size {tex_size} is too small");
+    let nv = verts.len();
+    let mut labels: Vec<(i32, bool)> = tri_parts.iter().copied().zip(tri_glass.iter().copied()).collect();
+    labels.sort_unstable();
+    labels.dedup();
+
+    // Drop triangles with bad indices or zero area.
+    let pos64: Vec<V3> = verts.iter().map(|&p| to64(p)).collect();
+    let mut src_tris = Vec::with_capacity(tris.len());
+    let mut src_label = Vec::with_capacity(tris.len());
+    let mut fn_raw: Vec<V3> = Vec::with_capacity(tris.len());
+    for (t, tri) in tris.iter().enumerate() {
+        ensure!(tri.iter().all(|&i| (i as usize) < nv), "triangle {t} has a vertex index out of range");
+        if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] {
+            continue;
+        }
+        let c = cross(sub(pos64[tri[1] as usize], pos64[tri[0] as usize]), sub(pos64[tri[2] as usize], pos64[tri[0] as usize]));
+        if !(len(c) > 0.0 && len(c).is_finite()) {
+            continue;
+        }
+        src_tris.push(*tri);
+        src_label.push(labels.binary_search(&(tri_parts[t], tri_glass[t])).unwrap() as u32);
+        fn_raw.push(c);
+    }
+    ensure!(!src_tris.is_empty(), "the mesh has no triangles with area");
+    let nt = src_tris.len();
+
+    // ---- Step 1: hard-edge normal splitting --------------------------------------------------
+    let mut vstart = vec![0u32; nv + 1];
+    for tri in &src_tris {
+        for &v in tri {
+            vstart[v as usize + 1] += 1;
+        }
+    }
+    for v in 0..nv {
+        vstart[v + 1] += vstart[v];
+    }
+    let mut vfaces = vec![0u32; vstart[nv] as usize];
+    let mut fill = vstart.clone();
+    for (t, tri) in src_tris.iter().enumerate() {
+        for &v in tri {
+            vfaces[fill[v as usize] as usize] = t as u32;
+            fill[v as usize] += 1;
+        }
+    }
+    let cos_split = (split_angle_deg as f64).to_radians().cos();
+    let fu: Vec<V3> = fn_raw.iter().map(|&c| unit(c)).collect();
+    let mut s_pos: Vec<[f32; 3]> = Vec::with_capacity(nv);
+    let mut s_nrm: Vec<[f32; 3]> = Vec::with_capacity(nv);
+    let mut corner = vec![0u32; nt * 3];
+    let mut parent: Vec<usize> = Vec::new();
+    let mut group_of: Vec<u32> = Vec::new();
+    let mut acc: Vec<V3> = Vec::new();
+    fn find(p: &mut [usize], mut i: usize) -> usize {
+        while p[i] != i {
+            p[i] = p[p[i]];
+            i = p[i];
+        }
+        i
+    }
+    for v in 0..nv {
+        let fan = &vfaces[vstart[v] as usize..vstart[v + 1] as usize];
+        if fan.is_empty() {
+            continue;
+        }
+        let k = fan.len();
+        parent.clear();
+        parent.extend(0..k);
+        for i in 0..k {
+            let fi = fan[i] as usize;
+            for j in i + 1..k {
+                let fj = fan[j] as usize;
+                if src_label[fi] != src_label[fj] || dot(fu[fi], fu[fj]) < cos_split {
+                    continue;
+                }
+                let ti = src_tris[fi];
+                let shares_edge = src_tris[fj].iter().any(|&x| x as usize != v && ti.contains(&x));
+                if shares_edge {
+                    let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
+                    if ri != rj {
+                        parent[ri] = rj;
+                    }
+                }
+            }
+        }
+        group_of.clear();
+        group_of.resize(k, u32::MAX);
+        acc.clear();
+        for i in 0..k {
+            let r = find(&mut parent, i);
+            if group_of[r] == u32::MAX {
+                group_of[r] = acc.len() as u32;
+                acc.push([0.0; 3]);
+            }
+            let g = group_of[r] as usize;
+            acc[g] = add(acc[g], fn_raw[fan[i] as usize]);
+        }
+        let base = s_pos.len() as u32;
+        for (g, n) in acc.iter().enumerate() {
+            let mut n = unit(*n);
+            if len(n) == 0.0 {
+                // Opposite faces cancelled out; use the first face of the group.
+                let i = (0..k).find(|&i| group_of[find(&mut parent, i)] == g as u32).unwrap();
+                n = fu[fan[i] as usize];
+            }
+            s_pos.push(verts[v]);
+            s_nrm.push([n[0] as f32, n[1] as f32, n[2] as f32]);
+        }
+        for i in 0..k {
+            let f = fan[i] as usize;
+            let slot = src_tris[f].iter().position(|&x| x as usize == v).unwrap();
+            corner[f * 3 + slot] = base + group_of[find(&mut parent, i)];
+        }
+    }
+    let s_tris: Vec<[u32; 3]> = corner.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+
+    // ---- Step 2: xatlas UV unwrap ------------------------------------------------------------
+    let flat_pos: Vec<f32> = s_pos.iter().flatten().copied().collect();
+    let flat_nrm: Vec<f32> = s_nrm.iter().flatten().copied().collect();
+    let flat_idx: Vec<u32> = s_tris.iter().flatten().copied().collect();
+    let decl = xatlas_rs_v2::MeshDecl {
+        vertex_position_data: xatlas_rs_v2::MeshData::Contiguous(&flat_pos),
+        vertex_normal_data: Some(xatlas_rs_v2::MeshData::Contiguous(&flat_nrm)),
+        index_data: Some(xatlas_rs_v2::IndexData::U32(&flat_idx)),
+        face_material_data: Some(&src_label),
+        face_count: nt as u32,
+        ..Default::default()
+    };
+    let mut atlas = xatlas_rs_v2::Xatlas::new();
+    if let Err(e) = atlas.add_mesh(&decl) {
+        bail!("xatlas rejected the mesh: {e:?}");
+    }
+    let chart_opts = xatlas_rs_v2::ChartOptions { normal_seam_weight: 2000.0, ..Default::default() };
+    let pad_px = (tex_size / 256).max(16);
+    let pack = |tpu: f32| xatlas_rs_v2::PackOptions {
+        padding: pad_px,
+        texels_per_unit: tpu,
+        resolution: tex_size,
+        bilinear: true,
+        ..Default::default()
+    };
+    // Single-pass chart generation + pack (fast!). Only repack once if xatlas returned >1 atlas.
+    atlas.generate(&chart_opts, &pack(0.0));
+    if atlas.atlas_count() > 1 {
+        let mut tpu = atlas.texels_per_unit();
+        for _ in 0..8 {
+            tpu *= 0.85 / (atlas.atlas_count() as f32).sqrt();
+            atlas.pack_charts(&pack(tpu));
+            if atlas.atlas_count() <= 1 {
+                break;
+            }
+        }
+    }
+    ensure!(atlas.atlas_count() == 1, "xatlas did not pack into 1 atlas (got {})", atlas.atlas_count());
+    let (aw, ah) = (atlas.width().max(1) as f32, atlas.height().max(1) as f32);
+    let meshes = atlas.meshes();
+    let om = &meshes[0];
+    ensure!(om.index_array.len() == nt * 3, "xatlas returned {} indices for {} triangles", om.index_array.len(), nt);
+    let mut u_pos = Vec::with_capacity(om.vertex_array.len());
+    let mut u_nrm = Vec::with_capacity(om.vertex_array.len());
+    let mut u_uv = Vec::with_capacity(om.vertex_array.len());
+    let mut u_ok = Vec::with_capacity(om.vertex_array.len());
+    for v in &om.vertex_array {
+        let x = v.xref as usize;
+        u_pos.push(s_pos[x]);
+        u_nrm.push(s_nrm[x]);
+        u_uv.push([(v.uv[0] / aw).clamp(0.0, 1.0), (v.uv[1] / ah).clamp(0.0, 1.0)]);
+        u_ok.push(v.atlas_index >= 0);
+    }
+    let mut u_tris = Vec::with_capacity(nt);
+    let mut u_label = Vec::with_capacity(nt);
+    for (f, c) in om.index_array.chunks_exact(3).enumerate() {
+        if c.iter().all(|&i| u_ok[i as usize]) {
+            u_tris.push([c[0], c[1], c[2]]);
+            u_label.push(src_label[f]);
+        }
+    }
+    drop(meshes);
+    drop(atlas);
+    ensure!(!u_tris.is_empty(), "xatlas could not unwrap any triangle");
+
+    // ---- Step 3: MikkTSpace tangents ---------------------------------------------------------
+    let mut geo = MikkGeo { pos: &u_pos, nrm: &u_nrm, uv: &u_uv, tris: &u_tris, out: vec![[0.0; 4]; u_tris.len() * 3] };
+    ensure!(mikktspace::generate_tangents(&mut geo), "MikkTSpace could not generate tangents");
+    let corner_tan = geo.out;
+
+    // Split a vertex only where its corners got different tangents.
+    let mut out = GameMesh {
+        pos: Vec::with_capacity(u_pos.len()),
+        nrm: Vec::with_capacity(u_pos.len()),
+        tan: Vec::with_capacity(u_pos.len()),
+        uv: Vec::with_capacity(u_pos.len()),
+        tris: Vec::with_capacity(u_tris.len()),
+        tri_parts: Vec::with_capacity(u_tris.len()),
+        tri_glass: Vec::with_capacity(u_tris.len()),
+    };
+    let mut first: Vec<u32> = vec![u32::MAX; u_pos.len()];
+    let mut extra: HashMap<(u32, [u32; 4]), u32> = HashMap::new();
+    for (f, tri) in u_tris.iter().enumerate() {
+        let mut o = [0u32; 3];
+        for k in 0..3 {
+            let v = tri[k] as usize;
+            let mut t = corner_tan[f * 3 + k];
+            let l = (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt();
+            t = if l > 1e-6 && t.iter().all(|x| x.is_finite()) {
+                [t[0] / l, t[1] / l, t[2] / l, if t[3] < 0.0 { -1.0 } else { 1.0 }]
+            } else {
+                fallback_tangent(u_nrm[v])
+            };
+            let fv = first[v];
+            o[k] = if fv == u32::MAX {
+                first[v] = out.pos.len() as u32;
+                out.pos.push(u_pos[v]);
+                out.nrm.push(u_nrm[v]);
+                out.uv.push(u_uv[v]);
+                out.tan.push(t);
+                first[v]
+            } else if out.tan[fv as usize] == t {
+                fv
+            } else {
+                *extra.entry((v as u32, t.map(f32::to_bits))).or_insert_with(|| {
+                    out.pos.push(u_pos[v]);
+                    out.nrm.push(u_nrm[v]);
+                    out.uv.push(u_uv[v]);
+                    out.tan.push(t);
+                    (out.pos.len() - 1) as u32
+                })
+            };
+        }
+        out.tris.push(o);
+        let (p, g) = labels[u_label[f] as usize];
+        out.tri_parts.push(p);
+        out.tri_glass.push(g);
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Quad-dominant conversion
+// ---------------------------------------------------------------------------------------------
+
+/// Pairs triangles of `mesh` into convex quads for a clean Blender handoff.
+///
+/// Vertices that are bit-identical in position, normal and UV are welded first (`GameMesh` also
+/// splits vertices where only the MikkTSpace tangent differs, and quads do not carry tangents).
+/// Two triangles merge only when they:
+/// * share an edge with the same two welded vertices, used in opposite directions, by no other
+///   triangle (so UV seams and hard edges, which have split vertices, never merge),
+/// * have the same `(part, glass)`,
+/// * have face normals within `max_dihedral_deg`,
+/// * form a strictly convex quad with every corner between 15° and 165°.
+///
+/// Candidates are taken greedily by a regularity score (planarity, right corners, equal
+/// opposite edges). Quads keep the winding of their source triangles.
+pub fn triangles_to_quads(mesh: &GameMesh, max_dihedral_deg: f32) -> QuadMesh {
+    // Weld tangent-only splits.
+    let mut weld: HashMap<([u32; 3], [u32; 3], [u32; 2]), u32> = HashMap::with_capacity(mesh.pos.len());
+    let (mut pos, mut nrm, mut uv) = (Vec::new(), Vec::new(), Vec::new());
+    let map: Vec<u32> = (0..mesh.pos.len())
+        .map(|v| {
+            let key = (mesh.pos[v].map(f32::to_bits), mesh.nrm[v].map(f32::to_bits), mesh.uv[v].map(f32::to_bits));
+            *weld.entry(key).or_insert_with(|| {
+                pos.push(mesh.pos[v]);
+                nrm.push(mesh.nrm[v]);
+                uv.push(mesh.uv[v]);
+                (pos.len() - 1) as u32
+            })
+        })
+        .collect();
+    drop(weld);
+    let tris: Vec<[u32; 3]> = mesh.tris.iter().map(|t| t.map(|v| map[v as usize])).collect();
+    let nt = tris.len();
+    let p64: Vec<V3> = pos.iter().map(|&p| to64(p)).collect();
+    let fnrm: Vec<V3> = tris
+        .iter()
+        .map(|t| unit(cross(sub(p64[t[1] as usize], p64[t[0] as usize]), sub(p64[t[2] as usize], p64[t[0] as usize]))))
+        .collect();
+
+    // Undirected edge -> (triangle, slot of the edge start); sorted so equal edges are adjacent.
+    let mut edges: Vec<(u32, u32, u32, u8)> = Vec::with_capacity(nt * 3);
+    for (t, tri) in tris.iter().enumerate() {
+        if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] || len(fnrm[t]) == 0.0 {
+            continue;
+        }
+        for k in 0..3 {
+            let (a, b) = (tri[k], tri[(k + 1) % 3]);
+            edges.push((a.min(b), a.max(b), t as u32, k as u8));
+        }
+    }
+    edges.par_sort_unstable();
+
+    let cos_max = (max_dihedral_deg as f64).to_radians().cos();
+    let (cos_lo, cos_hi) = (165f64.to_radians().cos(), 15f64.to_radians().cos());
+    let mut cands: Vec<(f64, u32, u32, [u32; 4])> = Vec::new();
+    let mut i = 0;
+    while i < edges.len() {
+        let mut j = i + 1;
+        while j < edges.len() && edges[j].0 == edges[i].0 && edges[j].1 == edges[i].1 {
+            j += 1;
+        }
+        if j - i == 2 {
+            let (_, _, t0, k0) = edges[i];
+            let (_, _, t1, k1) = edges[i + 1];
+            let (a0, a1) = (&tris[t0 as usize], &tris[t1 as usize]);
+            let (p, q, r0) = (a0[k0 as usize], a0[(k0 as usize + 1) % 3], a0[(k0 as usize + 2) % 3]);
+            let opposite = a1[k1 as usize] == q && a1[(k1 as usize + 1) % 3] == p;
+            let same_label = mesh.tri_parts[t0 as usize] == mesh.tri_parts[t1 as usize]
+                && mesh.tri_glass[t0 as usize] == mesh.tri_glass[t1 as usize];
+            let (n0, n1) = (fnrm[t0 as usize], fnrm[t1 as usize]);
+            let planar = dot(n0, n1);
+            if opposite && same_label && planar >= cos_max {
+                let r1 = a1[(k1 as usize + 2) % 3];
+                // Boundary after removing p-q: p -> r1 -> q -> r0 (winding of t0 and t1).
+                let quad = [p, r1, q, r0];
+                let n = unit(add(n0, n1));
+                let c: Vec<V3> = quad
+                    .iter()
+                    .map(|&v| {
+                        let x = p64[v as usize];
+                        sub(x, scale(n, dot(x, n)))
+                    })
+                    .collect();
+                let mut ok = len(n) > 0.0;
+                let mut ortho = 0.0;
+                for k in 0..4 {
+                    let (prev, cur, next) = (c[(k + 3) % 4], c[k], c[(k + 1) % 4]);
+                    let (ea, eb) = (sub(prev, cur), sub(next, cur));
+                    let (la, lb) = (len(ea), len(eb));
+                    if la == 0.0 || lb == 0.0 || dot(cross(sub(cur, prev), eb), n) <= 0.0 {
+                        ok = false;
+                        break;
+                    }
+                    let cs = dot(ea, eb) / (la * lb);
+                    if !(cos_lo..=cos_hi).contains(&cs) {
+                        ok = false;
+                        break;
+                    }
+                    ortho += cs.abs();
+                }
+                if ok {
+                    let e: Vec<f64> = (0..4).map(|k| len(sub(c[(k + 1) % 4], c[k]))).collect();
+                    let aspect = 0.5 * (e[0].min(e[2]) / e[0].max(e[2]) + e[1].min(e[3]) / e[1].max(e[3]));
+                    let score = 0.3 * planar + 0.4 * (1.0 - ortho / 4.0) + 0.3 * aspect;
+                    cands.push((score, t0.min(t1), t0.max(t1), quad));
+                }
+            }
+        }
+        i = j;
+    }
+    cands.par_sort_unstable_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal).then((a.1, a.2).cmp(&(b.1, b.2))));
+
+    // Greedy pairing; a quad is emitted at the slot of its lower triangle.
+    let mut quad_at: Vec<Option<[u32; 4]>> = vec![None; nt];
+    let mut used = vec![false; nt];
+    for &(_, ta, tb, quad) in &cands {
+        if used[ta as usize] || used[tb as usize] {
+            continue;
+        }
+        used[ta as usize] = true;
+        used[tb as usize] = true;
+        quad_at[ta as usize] = Some(quad);
+    }
+    let mut out = QuadMesh {
+        pos,
+        nrm,
+        uv,
+        faces: Vec::with_capacity(nt),
+        face_parts: Vec::with_capacity(nt),
+        face_glass: Vec::with_capacity(nt),
+        quad_count: 0,
+        tri_count: 0,
+    };
+    for t in 0..nt {
+        let face = match quad_at[t] {
+            Some(q) => {
+                out.quad_count += 1;
+                PolyFace::Quad(q)
+            }
+            None if used[t] => continue,
+            None => {
+                out.tri_count += 1;
+                PolyFace::Tri(tris[t])
+            }
+        };
+        out.faces.push(face);
+        out.face_parts.push(mesh.tri_parts[t]);
+        out.face_glass.push(mesh.tri_glass[t]);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    pub(crate) struct Builder {
+        pub verts: Vec<[f32; 3]>,
+        pub tris: Vec<[u32; 3]>,
+        pub parts: Vec<i32>,
+        pub glass: Vec<bool>,
+    }
+
+    impl Builder {
+        pub fn new() -> Self {
+            Self { verts: vec![], tris: vec![], parts: vec![], glass: vec![] }
+        }
+
+        /// UV sphere of radius `r`; triangles wholly above z = `glass_z` are glass.
+        pub fn sphere(&mut self, r: f32, rings: u32, segs: u32, part: i32, glass_z: f32) {
+            let base = self.verts.len() as u32;
+            self.verts.push([0.0, 0.0, r]);
+            for i in 1..rings {
+                let th = std::f32::consts::PI * i as f32 / rings as f32;
+                for j in 0..segs {
+                    let ph = std::f32::consts::TAU * j as f32 / segs as f32;
+                    self.verts.push([r * th.sin() * ph.cos(), r * th.sin() * ph.sin(), r * th.cos()]);
+                }
+            }
+            self.verts.push([0.0, 0.0, -r]);
+            let south = self.verts.len() as u32 - 1;
+            let ring = |i: u32, j: u32| base + 1 + (i - 1) * segs + (j % segs);
+            let push = |s: &mut Self, t: [u32; 3]| {
+                let zmin = t.iter().map(|&v| s.verts[v as usize][2]).fold(f32::MAX, f32::min);
+                s.tris.push(t);
+                s.parts.push(part);
+                s.glass.push(zmin > glass_z);
+            };
+            for j in 0..segs {
+                push(self, [base, ring(1, j), ring(1, j + 1)]);
+                push(self, [south, ring(rings - 1, j + 1), ring(rings - 1, j)]);
+            }
+            for i in 1..rings - 1 {
+                for j in 0..segs {
+                    let (a, b, c, d) = (ring(i, j), ring(i, j + 1), ring(i + 1, j), ring(i + 1, j + 1));
+                    push(self, [a, c, b]);
+                    push(self, [b, c, d]);
+                }
+            }
+        }
+
+        /// Capped cylinder along x from x0 to x1, radius r, centred at (y, z) = c.
+        pub fn bar(&mut self, r: f32, x0: f32, x1: f32, c: [f32; 2], sides: u32, rings: u32, part: i32) {
+            let base = self.verts.len() as u32;
+            for i in 0..=rings {
+                let x = x0 + (x1 - x0) * i as f32 / rings as f32;
+                for j in 0..sides {
+                    let a = std::f32::consts::TAU * j as f32 / sides as f32;
+                    self.verts.push([x, c[0] + r * a.cos(), c[1] + r * a.sin()]);
+                }
+            }
+            let v = |i: u32, j: u32| base + i * sides + (j % sides);
+            let c0 = self.verts.len() as u32;
+            self.verts.push([x0, c[0], c[1]]);
+            let c1 = self.verts.len() as u32;
+            self.verts.push([x1, c[0], c[1]]);
+            let push = |s: &mut Self, t: [u32; 3]| {
+                s.tris.push(t);
+                s.parts.push(part);
+                s.glass.push(false);
+            };
+            for i in 0..rings {
+                for j in 0..sides {
+                    push(self, [v(i, j), v(i, j + 1), v(i + 1, j)]);
+                    push(self, [v(i, j + 1), v(i + 1, j + 1), v(i + 1, j)]);
+                }
+            }
+            for j in 0..sides {
+                push(self, [c0, v(0, j + 1), v(0, j)]);
+                push(self, [c1, v(rings, j), v(rings, j + 1)]);
+            }
+        }
+
+        pub fn dense(self) -> DenseMesh {
+            DenseMesh { verts: self.verts, tris: self.tris, tri_parts: self.parts, tri_glass: self.glass, cell: 0.004 }
+        }
+    }
+
+    const R: f32 = 0.5;
+    const BAR_R: f32 = 0.002;
+    const GLASS_Z: f32 = 0.3;
+
+    /// Big sphere (part 0, glass cap above z = 0.3) plus a 4 mm guard bar (part 1).
+    pub(crate) fn scene(rings: u32, segs: u32) -> DenseMesh {
+        let mut b = Builder::new();
+        b.sphere(R, rings, segs, 0, GLASS_Z);
+        b.bar(BAR_R, -0.15, 0.15, [0.0, 0.6], 16, 120, 1);
+        b.dense()
+    }
+
+    fn edge_counts(tris: &[[u32; 3]]) -> HashMap<(u32, u32), u32> {
+        let mut m = HashMap::new();
+        for t in tris {
+            for k in 0..3 {
+                let (i, j) = (t[k], t[(k + 1) % 3]);
+                *m.entry((i.min(j), i.max(j))).or_insert(0) += 1;
+            }
+        }
+        m
+    }
+
+    fn bar_min_centroid_radius(v: &[[f32; 3]], t: &[[u32; 3]], p: &[i32]) -> (f32, f32, f32, usize) {
+        let mut min_r = f32::MAX;
+        let (mut xmin, mut xmax) = (f32::MAX, f32::MIN);
+        let mut n = 0;
+        for (tri, &part) in t.iter().zip(p) {
+            if part != 1 {
+                continue;
+            }
+            n += 1;
+            let c: Vec<f32> = (0..3).map(|k| tri.iter().map(|&i| v[i as usize][k]).sum::<f32>() / 3.0).collect();
+            for &i in tri {
+                xmin = xmin.min(v[i as usize][0]);
+                xmax = xmax.max(v[i as usize][0]);
+            }
+            // Skip cap triangles (they touch the axis).
+            if (c[0].abs() - 0.15).abs() < 1e-4 {
+                continue;
+            }
+            min_r = min_r.min(((c[1] - 0.0).powi(2) + (c[2] - 0.6).powi(2)).sqrt());
+        }
+        (min_r, xmin, xmax, n)
+    }
+
+    #[test]
+    fn decimation_keeps_bar_shape_and_borders() {
+        let mesh = scene(120, 160);
+        let dense_tris = mesh.tris.len();
+        let target = 1500;
+        let (v, t, p, g) = decimate_part_preserving(&mesh, target);
+        assert!(t.len() <= target, "{} triangles for target {target}", t.len());
+        assert!(t.len() > target * 9 / 10, "stopped early at {} triangles", t.len());
+        assert_eq!(t.len(), p.len());
+        assert_eq!(t.len(), g.len());
+        assert!(dense_tris > 10 * t.len());
+
+        // Closed, manifold output.
+        for (_, c) in edge_counts(&t) {
+            assert_eq!(c, 2, "edge is not shared by exactly two triangles");
+        }
+        // No degenerate triangles; every vertex used.
+        let mut used = vec![false; v.len()];
+        for tri in &t {
+            let a = to64(v[tri[0] as usize]);
+            let c = cross(sub(to64(v[tri[1] as usize]), a), sub(to64(v[tri[2] as usize]), a));
+            assert!(len(c) > 0.0);
+            for &i in tri {
+                used[i as usize] = true;
+            }
+        }
+        assert!(used.iter().all(|&u| u));
+
+        // Sphere stays on its surface.
+        for (tri, &part) in t.iter().zip(&p) {
+            if part == 0 {
+                for &i in tri {
+                    let r = len(to64(v[i as usize]));
+                    assert!((r - R as f64).abs() < 0.01 * R as f64, "sphere vertex at radius {r}");
+                }
+            }
+        }
+
+        // Guard bar keeps its round cross-section along its whole length.
+        let (min_r, xmin, xmax, n) = bar_min_centroid_radius(&v, &t, &p);
+        assert!(n >= 40, "bar has only {n} triangles");
+        assert!(min_r > 0.95 * BAR_R, "bar cross-section collapsed: centroid radius {min_r}");
+        assert!(xmin < -0.149 && xmax > 0.149, "bar length lost: {xmin}..{xmax}");
+
+        // Glass border stays on its original latitude ring.
+        let ring_z = {
+            // The dense ring between glass and non-glass triangles.
+            let mut zs: Vec<f32> = Vec::new();
+            let mut lab: HashMap<u32, (bool, bool)> = HashMap::new();
+            for (tri, &gl) in mesh.tris.iter().zip(&mesh.tri_glass) {
+                for &i in tri {
+                    let e = lab.entry(i).or_insert((false, false));
+                    if gl { e.0 = true } else { e.1 = true }
+                }
+            }
+            for (i, (a, b)) in lab {
+                if a && b {
+                    zs.push(mesh.verts[i as usize][2]);
+                }
+            }
+            let z0 = zs[0];
+            assert!(zs.iter().all(|z| (z - z0).abs() < 1e-5));
+            z0
+        };
+        let mut lab = vec![(false, false); v.len()];
+        for (tri, &gl) in t.iter().zip(&g) {
+            for &i in tri {
+                if gl { lab[i as usize].0 = true } else { lab[i as usize].1 = true }
+            }
+        }
+        let mut n_border = 0;
+        for (i, &(a, b)) in lab.iter().enumerate() {
+            if a && b {
+                n_border += 1;
+                let z = v[i][2];
+                assert!((z - ring_z).abs() < 0.002, "glass border vertex moved off its ring: z = {z}, ring {ring_z}");
+            }
+        }
+        assert!(n_border >= 12, "glass border has only {n_border} vertices");
+        assert!(g.iter().any(|&x| x) && g.iter().any(|&x| !x));
+    }
+
+    #[test]
+    fn uniform_qem_crushes_the_bar() {
+        // Shows that the test above checks the old fault: without per-part scaling, the thin bar
+        // is the cheapest thing to collapse because quadric error is an absolute distance.
+        let mesh = scene(120, 160);
+        let (v, t, p, _) = decimate_impl(&mesh, 1500, Weighting::Uniform);
+        let (min_r, _, _, n) = bar_min_centroid_radius(&v, &t, &p);
+        assert!(min_r < 0.95 * BAR_R || n < 40, "uniform QEM kept the bar (r {min_r}, {n} tris)");
+    }
+
+    #[test]
+    fn open_border_and_non_manifold_edge_hold() {
+        // Curved open patch z = 0.2 (x^2 + y^2) over [-1, 1]^2, plus a fin on one interior edge.
+        let mut b = Builder::new();
+        let n = 60u32;
+        let surf = |x: f32, y: f32| 0.2 * (x * x + y * y);
+        for i in 0..=n {
+            for j in 0..=n {
+                let (x, y) = (2.0 * i as f32 / n as f32 - 1.0, 2.0 * j as f32 / n as f32 - 1.0);
+                b.verts.push([x, y, surf(x, y)]);
+            }
+        }
+        let id = |i: u32, j: u32| i * (n + 1) + j;
+        for i in 0..n {
+            for j in 0..n {
+                for t in [[id(i, j), id(i + 1, j), id(i + 1, j + 1)], [id(i, j), id(i + 1, j + 1), id(i, j + 1)]] {
+                    b.tris.push(t);
+                    b.parts.push(0);
+                    b.glass.push(false);
+                }
+            }
+        }
+        let (fa, fb) = (id(20, 20), id(21, 21));
+        let apex = b.verts.len() as u32;
+        b.verts.push([-0.3, -0.3, 0.5]);
+        b.tris.push([fa, fb, apex]);
+        b.parts.push(0);
+        b.glass.push(false);
+        let (pa, pb) = (b.verts[fa as usize], b.verts[fb as usize]);
+        let mesh = b.dense();
+
+        let (v, t, _, _) = decimate_part_preserving(&mesh, 200);
+        assert!(t.len() <= 200, "{} triangles", t.len());
+        assert!(v.iter().flatten().all(|x| x.is_finite()));
+        assert!(v.contains(&pa) && v.contains(&pb), "non-manifold edge vertices moved");
+        for p in &v {
+            assert!(p[0].abs() <= 1.0 + 1e-5 && p[1].abs() <= 1.0 + 1e-5, "vertex left the outline: {p:?}");
+        }
+        let mut rim = 0;
+        for (&(i, j), &c) in edge_counts(&t).iter() {
+            if c != 1 {
+                continue;
+            }
+            for k in [i, j] {
+                let p = v[k as usize];
+                if p == [-0.3, -0.3, 0.5] || p == pa || p == pb {
+                    continue;
+                }
+                rim += 1;
+                assert!((p[0].abs().max(p[1].abs()) - 1.0).abs() < 1e-4, "rim vertex moved inside: {p:?}");
+                assert!((p[2] - surf(p[0], p[1])).abs() < 5e-3, "rim vertex left the surface: {p:?}");
+            }
+        }
+        assert!(rim >= 8);
+        for c in [[-1.0f32, -1.0], [-1.0, 1.0], [1.0, -1.0], [1.0, 1.0]] {
+            assert!(v.iter().any(|p| (p[0] - c[0]).abs() < 1e-5 && (p[1] - c[1]).abs() < 1e-5), "corner {c:?} lost");
+        }
+    }
+
+    #[test]
+    fn crease_edges_stay_sharp() {
+        // A finely tessellated cube decimated hard must keep its 8 corners and flat faces.
+        let mut b = Builder::new();
+        let n = 24u32;
+        let faces: [([f32; 3], [f32; 3], [f32; 3]); 6] = [
+            ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+            ([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+            ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+            ([0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            ([0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+        ];
+        let mut index: HashMap<[i32; 3], u32> = HashMap::new();
+        for (nrm, u, w) in faces {
+            let mut id = |i: u32, j: u32, b: &mut Builder| {
+                let s = |k: usize| nrm[k] * n as f32 + (2.0 * i as f32 - n as f32) * u[k] + (2.0 * j as f32 - n as f32) * w[k];
+                let key = [s(0) as i32, s(1) as i32, s(2) as i32];
+                *index.entry(key).or_insert_with(|| {
+                    b.verts.push([key[0] as f32 / n as f32 * 0.01, key[1] as f32 / n as f32 * 0.01, key[2] as f32 / n as f32 * 0.01]);
+                    b.verts.len() as u32 - 1
+                })
+            };
+            for i in 0..n {
+                for j in 0..n {
+                    let (a, c, d, e) = (id(i, j, &mut b), id(i + 1, j, &mut b), id(i, j + 1, &mut b), id(i + 1, j + 1, &mut b));
+                    for t in [[a, c, e], [a, e, d]] {
+                        b.tris.push(t);
+                        b.parts.push(0);
+                        b.glass.push(false);
+                    }
+                }
+            }
+        }
+        let mesh = b.dense();
+        let (v, t, _, _) = decimate_part_preserving(&mesh, 12);
+        assert!(t.len() <= 40, "cube kept {} triangles", t.len());
+        for p in &v {
+            for k in 0..3 {
+                let on_face = (0..3).any(|a| (p[a].abs() - 0.01).abs() < 1e-6);
+                assert!(on_face && p[k].abs() <= 0.01 + 1e-6, "cube vertex moved off the surface: {p:?}");
+            }
+        }
+        let corners = v.iter().filter(|p| p.iter().all(|c| (c.abs() - 0.01).abs() < 1e-6)).count();
+        assert_eq!(corners, 8);
+    }
+
+    #[test]
+    fn game_mesh_normals_uvs_and_tangents() {
+        let mesh = scene(40, 48);
+        let (v, t, p, g) = decimate_part_preserving(&mesh, 2500);
+        let gm = build_game_mesh(&v, &t, &p, &g, 40.0, 1024).unwrap();
+        assert_eq!(gm.tris.len(), gm.tri_parts.len());
+        assert_eq!(gm.tris.len(), gm.tri_glass.len());
+        assert!(gm.tris.len() >= t.len() * 99 / 100, "lost triangles in unwrap: {} of {}", gm.tris.len(), t.len());
+        let n = gm.pos.len();
+        assert!(gm.nrm.len() == n && gm.tan.len() == n && gm.uv.len() == n);
+        assert!(gm.tri_glass.iter().any(|&x| x) && gm.tri_parts.contains(&1));
+
+        let mut agree = 0usize;
+        let mut total = 0usize;
+        for i in 0..n {
+            let nn = to64(gm.nrm[i]);
+            assert!((len(nn) - 1.0).abs() < 1e-4);
+            let tt = [gm.tan[i][0] as f64, gm.tan[i][1] as f64, gm.tan[i][2] as f64];
+            assert!(gm.tan[i].iter().all(|x| x.is_finite()));
+            assert!((len(tt) - 1.0).abs() < 1e-4);
+            assert!(gm.tan[i][3] == 1.0 || gm.tan[i][3] == -1.0);
+            assert!(dot(nn, tt).abs() < 1e-2, "tangent not perpendicular to normal");
+            assert!(gm.uv[i].iter().all(|&x| (0.0..=1.0).contains(&x)));
+        }
+        // Convention: T follows +u, and cross(N, T) * w follows +v (OpenGL v, image up).
+        for tri in &gm.tris {
+            let [a, b, c] = tri.map(|i| i as usize);
+            let (p0, p1, p2) = (to64(gm.pos[a]), to64(gm.pos[b]), to64(gm.pos[c]));
+            let (e1, e2) = (sub(p1, p0), sub(p2, p0));
+            let (du1, dv1) = ((gm.uv[b][0] - gm.uv[a][0]) as f64, (gm.uv[b][1] - gm.uv[a][1]) as f64);
+            let (du2, dv2) = ((gm.uv[c][0] - gm.uv[a][0]) as f64, (gm.uv[c][1] - gm.uv[a][1]) as f64);
+            let det = du1 * dv2 - du2 * dv1;
+            if det.abs() < 1e-12 {
+                continue;
+            }
+            let dpdu = scale(sub(scale(e1, dv2), scale(e2, dv1)), 1.0 / det);
+            let dpdv = scale(sub(scale(e2, du1), scale(e1, du2)), 1.0 / det);
+            for &i in &[a, b, c] {
+                let nn = to64(gm.nrm[i]);
+                let tt = [gm.tan[i][0] as f64, gm.tan[i][1] as f64, gm.tan[i][2] as f64];
+                let bb = scale(cross(nn, tt), gm.tan[i][3] as f64);
+                total += 1;
+                if dot(tt, dpdu) > 0.0 && dot(bb, dpdv) > 0.0 {
+                    agree += 1;
+                }
+            }
+        }
+        assert!(agree as f64 > 0.99 * total as f64, "tangent basis disagrees with UV gradients: {agree} / {total}");
+    }
+
+    #[test]
+    fn hard_edges_split_exactly() {
+        // Unit cube, 12 triangles: every corner splits into 3 exact axis normals.
+        let p: Vec<[f32; 3]> = (0..8).map(|i| [(i & 1) as f32, ((i >> 1) & 1) as f32, ((i >> 2) & 1) as f32]).collect();
+        let quads = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
+        let mut t = Vec::new();
+        for q in quads {
+            t.push([q[0], q[1], q[2]]);
+            t.push([q[0], q[2], q[3]]);
+        }
+        let gm = build_game_mesh(&p, &t, &[3; 12], &[false; 12], 40.0, 256).unwrap();
+        assert!(gm.pos.len() >= 24);
+        for (tri, _) in gm.tris.iter().zip(0..) {
+            let n0 = gm.nrm[tri[0] as usize];
+            for &i in tri {
+                assert_eq!(gm.nrm[i as usize], n0);
+            }
+            assert_eq!(n0.iter().filter(|c| c.abs() == 1.0).count(), 1, "normal {n0:?} is not an exact axis");
+        }
+        assert!(gm.tri_parts.iter().all(|&x| x == 3));
+    }
+
+    /// Cube-sphere with `n` x `n` quads per face: valence 4-6, like a dual-contoured surface.
+    fn cube_sphere(b: &mut Builder, r: f32, n: u32, part: i32) {
+        let mut index: HashMap<[i32; 3], u32> = HashMap::new();
+        let faces: [([i32; 3], [i32; 3], [i32; 3]); 6] = [
+            ([1, 0, 0], [0, 1, 0], [0, 0, 1]),
+            ([-1, 0, 0], [0, 0, 1], [0, 1, 0]),
+            ([0, 1, 0], [0, 0, 1], [1, 0, 0]),
+            ([0, -1, 0], [1, 0, 0], [0, 0, 1]),
+            ([0, 0, 1], [1, 0, 0], [0, 1, 0]),
+            ([0, 0, -1], [0, 1, 0], [1, 0, 0]),
+        ];
+        let m = n as i32;
+        for (nn, u, w) in faces {
+            let mut id = |i: i32, j: i32, b: &mut Builder| {
+                let key: [i32; 3] = std::array::from_fn(|k| nn[k] * m + (2 * i - m) * u[k] + (2 * j - m) * w[k]);
+                *index.entry(key).or_insert_with(|| {
+                    let p = unit(key.map(|x| x as f64));
+                    b.verts.push([r * p[0] as f32, r * p[1] as f32, r * p[2] as f32]);
+                    b.verts.len() as u32 - 1
+                })
+            };
+            for i in 0..m {
+                for j in 0..m {
+                    let (a, c, d, e) = (id(i, j, b), id(i + 1, j, b), id(i, j + 1, b), id(i + 1, j + 1, b));
+                    for t in [[a, c, e], [a, e, d]] {
+                        b.tris.push(t);
+                        b.parts.push(part);
+                        b.glass.push(false);
+                    }
+                }
+            }
+        }
+    }
+
+    fn time_decimation(n: u32) {
+        let mut b = Builder::new();
+        cube_sphere(&mut b, 0.5, n, 0);
+        b.bar(0.002, -0.15, 0.15, [0.0, 0.6], 16, 120, 1);
+        let mesh = b.dense();
+        let n = mesh.tris.len();
+        let t0 = Instant::now();
+        let (_, t, _, _) = decimate_part_preserving(&mesh, 40_000);
+        let dt = t0.elapsed().as_secs_f64();
+        println!("decimated {n} -> {} triangles in {dt:.3} s", t.len());
+    }
+
+    #[test]
+    #[ignore = "timing; run with --release -- --ignored --nocapture"]
+    fn decimation_speed_2m() {
+        time_decimation(408);
+    }
+
+    #[test]
+    #[ignore = "timing; run with --release -- --ignored --nocapture"]
+    fn decimation_speed_4m() {
+        time_decimation(577);
+    }
+
+    #[test]
+    #[ignore = "timing; run with --release -- --ignored --nocapture"]
+    fn decimation_speed_8m() {
+        time_decimation(816);
+    }
+}

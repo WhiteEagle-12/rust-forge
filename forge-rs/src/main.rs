@@ -1,0 +1,322 @@
+//! Forge v2 (Rust): ultra-fast GPU SDF modeling, checking, previewing, and adaptive game-ready GLB export.
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use forge::daemon::{execute_request, send_to_daemon, serve_daemon, Request};
+use forge::gpu::GpuEngine;
+use std::path::{Path, PathBuf};
+use std::process;
+
+#[derive(Parser)]
+#[command(name = "forge", version = "2.0.0", about = "Write a 3D model as one GLSL file, then preview, check and export it on the GPU.")]
+struct Cli {
+    /// Disable persistent GPU daemon and run in-process
+    #[arg(long, global = true)]
+    no_daemon: bool,
+
+    /// Path to lib/ folder containing crane_sdf.glsl and forge.glsl
+    #[arg(long, global = true)]
+    lib: Option<PathBuf>,
+
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Compile the model and run geometry checks (prints text only)
+    Check {
+        model: PathBuf,
+        #[arg(long, default_value_t = 192)]
+        res: usize,
+    },
+    /// Check the model, render a labelled 9-view sheet, and save the round
+    Preview {
+        model: PathBuf,
+        #[arg(long, default_value_t = 800)]
+        size: u32,
+        #[arg(long, default_value_t = 4)]
+        samples: u32,
+        /// Extra close-up centred on X,Y,Z,RADIUS[,AZ,EL]; repeat for more (supports negative values!)
+        #[arg(long, allow_hyphen_values = true)]
+        close: Vec<String>,
+    },
+    /// Render one image
+    View {
+        model: PathBuf,
+        #[arg(short, long, default_value = "view.png")]
+        out: String,
+        #[arg(long, default_value_t = 35.0, allow_hyphen_values = true)]
+        az: f32,
+        #[arg(long, default_value_t = 18.0, allow_hyphen_values = true)]
+        el: f32,
+        #[arg(long, allow_hyphen_values = true)]
+        at: Option<String>,
+        #[arg(long, default_value = "beauty")]
+        mode: String,
+        #[arg(long, default_value_t = 1000)]
+        size: u32,
+        #[arg(long, default_value_t = 6)]
+        samples: u32,
+        #[arg(long, default_value = "z")]
+        axis: String,
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        offset: f32,
+    },
+    /// Export an adaptive, part-preserving low-poly GLB with MikkTSpace UVs and baked PBR textures
+    Game {
+        model: PathBuf,
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Target triangle budget (0 = keep full sparse dual contour mesh)
+        #[arg(long, default_value_t = 60000)]
+        tris: usize,
+        /// Baked PBR texture resolution (2048 or 4096)
+        #[arg(long, default_value_t = 2048)]
+        tex: u32,
+        /// Sparse dual-contouring source grid resolution
+        #[arg(long, default_value_t = 512)]
+        res: usize,
+        /// Also save PNG texture maps next to the GLB
+        #[arg(long)]
+        maps: bool,
+        /// Hard-edge normal split angle in degrees
+        #[arg(long, default_value_t = 40.0)]
+        split_angle: f32,
+        /// Comma-separated LOD triangle budgets (e.g. 60000,20000,5000 -> writes _lod0/1/2.glb)
+        #[arg(long, value_delimiter = ',')]
+        lods: Vec<usize>,
+        /// Also export a quad-dominant .obj + .mtl + PBR maps alongside the GLB
+        #[arg(long)]
+        quads: bool,
+        /// Bind external PNG decal/heightmap slot (e.g. --decal 0=crest.png); repeat up to 4
+        #[arg(long)]
+        decal: Vec<String>,
+    },
+    /// Export clean mesh + PBR maps and save a rigging-ready Blender .blend file in one command
+    Handoff {
+        model: PathBuf,
+        #[arg(short, long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 60000)]
+        tris: usize,
+        #[arg(long, default_value_t = 2048)]
+        tex: u32,
+        #[arg(long, default_value_t = 512)]
+        res: usize,
+        /// Use quad-dominant pairing (.obj) when importing into Blender
+        #[arg(long)]
+        quads: bool,
+        /// Optional Blender Quadriflow target quad face count (0 = skip Quadriflow)
+        #[arg(long, default_value_t = 0)]
+        quadriflow: usize,
+        #[arg(long)]
+        decal: Vec<String>,
+    },
+    /// Query exact surface coordinates, normals, distances and part IDs (~10 ms, zero guesswork!)
+    Probe {
+        model: PathBuf,
+        /// Drop a vertical ray from above at X,Z -> returns exact surface (x,y,z), normal and part
+        #[arg(long, allow_hyphen_values = true)]
+        drop: Vec<String>,
+        /// Cast a ray X,Y,Z,DX,DY,DZ -> returns exact surface hit, distance t, normal and part
+        #[arg(long, allow_hyphen_values = true)]
+        ray: Vec<String>,
+        /// Query signed distance, nearest surface point, normal and part at X,Y,Z
+        #[arg(long, allow_hyphen_values = true)]
+        point: Vec<String>,
+    },
+    /// Alias for `game` (clean adaptive GLB export with default 80k tris / 4096 maps for studio quality)
+    Mesh {
+        model: PathBuf,
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        #[arg(long, default_value_t = 80000)]
+        tris: usize,
+        #[arg(long, default_value_t = 4096)]
+        tex: u32,
+        #[arg(long, default_value_t = 512)]
+        res: usize,
+        #[arg(long)]
+        maps: bool,
+    },
+    /// Run the persistent GPU daemon in the foreground (normally auto-started)
+    Daemon,
+    /// Stop the running GPU daemon
+    Stop,
+    /// Ping the GPU daemon and show active GPU
+    Status,
+}
+
+fn find_lib_dir(cli_lib: Option<&Path>) -> Result<PathBuf> {
+    if let Some(p) = cli_lib {
+        return Ok(forge::canonical(p).unwrap_or_else(|_| p.to_path_buf()));
+    }
+    if let Ok(env_lib) = std::env::var("FORGE_LIB") {
+        let p = PathBuf::from(env_lib);
+        if p.join("crane_sdf.glsl").exists() {
+            return Ok(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors() {
+            let cand = anc.join("lib");
+            if cand.join("crane_sdf.glsl").exists() {
+                return Ok(cand);
+            }
+        }
+    }
+    let cwd_lib = std::env::current_dir()?.join("lib");
+    if cwd_lib.join("crane_sdf.glsl").exists() {
+        return Ok(cwd_lib);
+    }
+    anyhow::bail!("Could not locate `lib/crane_sdf.glsl`. Pass --lib PATH or set FORGE_LIB.")
+}
+
+fn abs_path(p: &Path) -> Result<PathBuf> {
+    if p.is_absolute() {
+        Ok(p.to_path_buf())
+    } else {
+        Ok(std::env::current_dir()?.join(p))
+    }
+}
+
+fn parse_decals(specs: &[String]) -> Result<Vec<(usize, PathBuf)>> {
+    let mut out = Vec::new();
+    for s in specs {
+        let (k, v) = s
+            .split_once('=')
+            .ok_or_else(|| anyhow::anyhow!("Invalid --decal `{s}` (expected SLOT=PATH, e.g. 0=crest.png)"))?;
+        let slot: usize = k.trim().parse().context("Decal slot must be 0..3")?;
+        if slot >= 4 {
+            anyhow::bail!("Decal slot {slot} out of range (0..3)");
+        }
+        out.push((slot, abs_path(Path::new(v.trim()))?));
+    }
+    Ok(out)
+}
+
+fn forced_gpu_from_env() -> Option<usize> {
+    std::env::var("FORGE_GPU").ok().and_then(|s| s.parse().ok())
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("[ERROR] {e}");
+        process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    let cli = Cli::parse();
+    let forced_gpu = forced_gpu_from_env();
+
+    match cli.cmd {
+        Cmd::Daemon => return serve_daemon(forced_gpu),
+        Cmd::Stop => {
+            if let Ok(r) = send_to_daemon(forced_gpu, &Request::Shutdown, false) {
+                print!("{}", r.stdout);
+            } else {
+                println!("Daemon is not running.");
+            }
+            return Ok(());
+        }
+        Cmd::Status => {
+            let r = send_to_daemon(forced_gpu, &Request::Ping, true)?;
+            print!("{}", r.stdout);
+            process::exit(r.exit_code);
+        }
+        _ => {}
+    }
+
+    let lib_dir = find_lib_dir(cli.lib.as_deref())?;
+    let req = match cli.cmd {
+        Cmd::Check { model, res } => Request::Check {
+            model: abs_path(&model)?,
+            lib_dir,
+            res,
+        },
+        Cmd::Preview { model, size, samples, close } => Request::Preview {
+            model: abs_path(&model)?,
+            lib_dir,
+            size,
+            samples,
+            close,
+        },
+        Cmd::View { model, out, az, el, at, mode, size, samples, axis, offset } => Request::View {
+            model: abs_path(&model)?,
+            lib_dir,
+            out,
+            az,
+            el,
+            at,
+            mode,
+            size,
+            samples,
+            axis,
+            offset,
+        },
+        Cmd::Game { model, out, tris, tex, res, maps, split_angle, lods, quads, decal } => Request::Game {
+            model: abs_path(&model)?,
+            lib_dir,
+            out: out.as_deref().map(abs_path).transpose()?,
+            tris,
+            tex,
+            res,
+            maps,
+            split_angle,
+            lods,
+            quads,
+            decals: parse_decals(&decal)?,
+        },
+        Cmd::Mesh { model, out, tris, tex, res, maps } => Request::Game {
+            model: abs_path(&model)?,
+            lib_dir,
+            out: out.as_deref().map(abs_path).transpose()?,
+            tris,
+            tex,
+            res,
+            maps,
+            split_angle: 40.0,
+            lods: Vec::new(),
+            quads: false,
+            decals: Vec::new(),
+        },
+        Cmd::Handoff { model, out, tris, tex, res, quads, quadriflow, decal } => Request::Handoff {
+            model: abs_path(&model)?,
+            lib_dir,
+            out: abs_path(&out)?,
+            tris,
+            tex,
+            res,
+            quads,
+            quadriflow,
+            decals: parse_decals(&decal)?,
+        },
+        Cmd::Probe { model, drop, ray, point } => Request::Probe {
+            model: abs_path(&model)?,
+            lib_dir,
+            drops: drop,
+            rays: ray,
+            points: point,
+        },
+        Cmd::Daemon | Cmd::Stop | Cmd::Status => unreachable!(),
+    };
+
+    let resp = if cli.no_daemon || std::env::var("FORGE_NO_DAEMON").is_ok() {
+        let mut eng = GpuEngine::new(forced_gpu).context("Failed to initialize GPU engine")?;
+        execute_request(&mut eng, req)
+    } else {
+        match send_to_daemon(forced_gpu, &req, true) {
+            Ok(r) => r,
+            Err(_) => {
+                // Fallback to direct in-process execution if daemon fails
+                let mut eng = GpuEngine::new(forced_gpu)?;
+                execute_request(&mut eng, req)
+            }
+        }
+    };
+
+    print!("{}", resp.stdout);
+    process::exit(resp.exit_code);
+}

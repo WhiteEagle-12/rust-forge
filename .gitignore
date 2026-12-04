@@ -1,0 +1,8 @@
+/forge-rs/target/
+rounds/
+*.glb
+*.blend
+*.blend1
+*.obj
+*.mtl
+__pycache__/
