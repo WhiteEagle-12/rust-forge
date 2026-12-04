@@ -88,11 +88,25 @@ pub struct Response {
     pub stdout: String,
 }
 
+/// Names the daemon for this GPU choice and this exact binary, so a rebuilt or second
+/// install never talks to a daemon started by another binary.
 fn daemon_tag(forced_gpu: Option<usize>) -> String {
-    match forced_gpu {
+    let gpu = match forced_gpu {
         Some(i) => format!("gpu{i}"),
         None => "auto".to_string(),
+    };
+    let mut h: u32 = 0x811c_9dc5;
+    if let Ok(exe) = std::env::current_exe().and_then(|e| e.canonicalize()) {
+        let stamp = std::fs::metadata(&exe)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        for b in format!("{}|{stamp}", exe.display()).bytes() {
+            h = (h ^ b as u32).wrapping_mul(0x0100_0193);
+        }
     }
+    format!("{gpu}-{h:08x}")
 }
 
 #[cfg(unix)]
@@ -125,8 +139,10 @@ mod ipc {
     pub use std::net::{TcpListener as Listener, TcpStream as Stream};
 
     fn addr(tag: &str) -> SocketAddr {
-        let offset = tag.strip_prefix("gpu").and_then(|n| n.parse::<u16>().ok()).map_or(0, |n| n + 1);
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 47811 + offset))
+        let (gpu, hash) = tag.split_once('-').unwrap_or((tag, "0"));
+        let gpu = gpu.strip_prefix("gpu").and_then(|n| n.parse::<u16>().ok()).map_or(0, |n| n + 1) % 8;
+        let slot = (u32::from_str_radix(hash, 16).unwrap_or(0) % 1500) as u16;
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 47811 + slot * 8 + gpu))
     }
     pub fn bind(tag: &str) -> std::io::Result<Listener> {
         Listener::bind(addr(tag))
