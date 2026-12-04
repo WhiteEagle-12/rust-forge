@@ -839,6 +839,19 @@ fn fallback_tangent(n: [f32; 3]) -> [f32; 4] {
 /// * xatlas packs one atlas of `tex_size` texels with `max(tex_size / 256, 12)` texels of padding.
 ///   Hard edges and `(part, glass)` changes are chart borders.
 /// * UVs and tangents follow the convention in the module docs.
+/// Scale that makes a mesh about 100 units across for xatlas.
+fn uv_scale(pos: &[[f32; 3]]) -> f32 {
+    let (lo, hi) = pos.iter().fold(([f32::MAX; 3], [f32::MIN; 3]), |(lo, hi), p| {
+        ([lo[0].min(p[0]), lo[1].min(p[1]), lo[2].min(p[2])], [hi[0].max(p[0]), hi[1].max(p[1]), hi[2].max(p[2])])
+    });
+    100.0 / (hi[0] - lo[0]).max(hi[1] - lo[1]).max(hi[2] - lo[2]).max(1e-9)
+}
+
+/// Smallest triangle area, in model units, that the UV unwrap keeps.
+pub fn uv_min_area(pos: &[[f32; 3]]) -> f32 {
+    f32::EPSILON / uv_scale(pos).powi(2)
+}
+
 pub fn build_game_mesh(
     verts: &[[f32; 3]],
     tris: &[[u32; 3]],
@@ -968,10 +981,7 @@ pub fn build_game_mesh(
     // ---- Step 2: xatlas UV unwrap ------------------------------------------------------------
     // xatlas ignores faces with an area under FLT_EPSILON in its own units. Models are in metres,
     // so scale them to about 100 units across, or every triangle under ~0.5 mm would be dropped.
-    let (lo, hi) = s_pos.iter().fold(([f32::MAX; 3], [f32::MIN; 3]), |(lo, hi), p| {
-        ([lo[0].min(p[0]), lo[1].min(p[1]), lo[2].min(p[2])], [hi[0].max(p[0]), hi[1].max(p[1]), hi[2].max(p[2])])
-    });
-    let k = 100.0 / (hi[0] - lo[0]).max(hi[1] - lo[1]).max(hi[2] - lo[2]).max(1e-9);
+    let k = uv_scale(&s_pos);
     let flat_pos: Vec<f32> = s_pos.iter().flatten().map(|v| v * k).collect();
     let flat_nrm: Vec<f32> = s_nrm.iter().flatten().copied().collect();
     let flat_idx: Vec<u32> = s_tris.iter().flatten().copied().collect();
@@ -988,7 +998,7 @@ pub fn build_game_mesh(
         bail!("xatlas rejected the mesh: {e:?}");
     }
     let chart_opts = xatlas_rs_v2::ChartOptions { normal_seam_weight: 2000.0, ..Default::default() };
-    let pad_px = (tex_size / 256).max(16);
+    let pad_px = (tex_size / 256).clamp(2, 16);
     let pack = |tpu: f32| xatlas_rs_v2::PackOptions {
         padding: pad_px,
         texels_per_unit: tpu,
@@ -997,12 +1007,20 @@ pub fn build_game_mesh(
         ..Default::default()
     };
     // Single-pass chart generation + pack (fast!). Only repack once if xatlas returned >1 atlas.
-    atlas.generate(&chart_opts, &pack(0.0));
+    let tg = std::time::Instant::now();
+    atlas.compute_charts(&chart_opts);
+    let prof = std::env::var("FORGE_PROFILE").is_ok();
+    if prof { eprintln!("[prof] xatlas charts {:.2}s", tg.elapsed().as_secs_f64()); }
+    let tg = std::time::Instant::now();
+    atlas.pack_charts(&pack(0.0));
+    if prof { eprintln!("[prof] xatlas pack {:.2}s, {} atlases", tg.elapsed().as_secs_f64(), atlas.atlas_count()); }
     if atlas.atlas_count() > 1 {
         let mut tpu = atlas.texels_per_unit();
         for _ in 0..8 {
             tpu *= 0.85 / (atlas.atlas_count() as f32).sqrt();
+            let tp = std::time::Instant::now();
             atlas.pack_charts(&pack(tpu));
+            if prof { eprintln!("[prof] xatlas repack {:.2}s, {} atlases", tp.elapsed().as_secs_f64(), atlas.atlas_count()); }
             if atlas.atlas_count() <= 1 {
                 break;
             }

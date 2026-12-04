@@ -382,12 +382,18 @@ pub fn run_game_export(
         let (mut proj_v, _) = eng.project_points(&model, &verts, 0.25 * cell, 0.45 * cell, true);
         // Where projection collapses a triangle, keep its corners where they were. Dropping the
         // triangle would leave a crack.
+        // A triangle counts as flat where the UV unwrap would ignore it.
+        let flat = 4.0 * crate::remesh::uv_min_area(&verts);
+        // Returns > 1 for a triangle that is not flat: area above the unwrap limit, and height
+        // above 1e-5 of the longest edge (collinear corners).
         let area2 = |v: &[[f32; 3]], t: [u32; 3]| {
             let [a, b, c] = t.map(|i| glam::Vec3::from(v[i as usize]));
-            (b - a).cross(c - a).length_squared()
+            let a2 = (b - a).cross(c - a).length();
+            let l2 = (b - a).length_squared().max((c - b).length_squared()).max((a - c).length_squared());
+            (0.5 * a2 / flat).min(a2 / (1e-5 * l2).max(1e-30))
         };
         for &t in &tris_v {
-            if area2(&proj_v, t) <= 1e-18 && area2(&verts, t) > 1e-18 {
+            if area2(&proj_v, t) <= 1.0 && area2(&verts, t) > 1.0 {
                 for i in t {
                     proj_v[i as usize] = verts[i as usize];
                 }
@@ -405,22 +411,36 @@ pub fn run_game_export(
             }
             i
         }
-        for &t in &tris_v {
-            if area2(&verts, t) <= 1e-18 {
+        // A collapse moves a vertex and can flatten a neighbour, so repeat until none is flat.
+        for _ in 0..8 {
+            let mut changed = false;
+            for &t in &tris_v {
+                let t = t.map(|v| root(&mut weld, v));
+                if t[0] == t[1] || t[1] == t[2] || t[0] == t[2] || area2(&verts, t) > 1.0 {
+                    continue;
+                }
                 let d = |i: usize, j: usize| (glam::Vec3::from(verts[t[i] as usize]) - glam::Vec3::from(verts[t[j] as usize])).length_squared();
                 let (i, j) = [(0, 1), (1, 2), (2, 0)].into_iter().min_by(|x, y| d(x.0, x.1).total_cmp(&d(y.0, y.1))).unwrap();
-                let (ri, rj) = (root(&mut weld, t[i]), root(&mut weld, t[j]));
-                if ri != rj {
-                    weld[rj as usize] = ri;
+                // A long flat triangle stays: a collapse would move a vertex far, and it has no area to show.
+                if d(i, j) > (0.5 * cell) * (0.5 * cell) {
+                    continue;
                 }
+                weld[t[j] as usize] = t[i];
+                changed = true;
             }
+            if !changed {
+                break;
+            }
+        }
+        for t in tris_v.iter_mut() {
+            *t = t.map(|v| root(&mut weld, v));
         }
         let mut keep_tris = Vec::with_capacity(tris_v.len());
         let mut keep_parts = Vec::with_capacity(tri_parts.len());
         let mut keep_glass = Vec::with_capacity(tri_glass.len());
         for i in 0..tris_v.len() {
-            let t = tris_v[i].map(|v| root(&mut weld, v));
-            if area2(&verts, t) > 1e-18 {
+            let t = tris_v[i];
+            if t[0] != t[1] && t[1] != t[2] && t[0] != t[2] {
                 keep_tris.push(t);
                 keep_parts.push(tri_parts[i]);
                 keep_glass.push(tri_glass[i]);
@@ -453,6 +473,26 @@ pub fn run_game_export(
         if prof { eprintln!("[prof] glb={:.3}s", t6.elapsed().as_secs_f64()); }
         let out_abs = crate::canonical(&out_path).unwrap_or(out_path);
 
+        // Flat triangles have no area, so losing them in the unwrap leaves no visible hole.
+        let area = |v: &[[f32; 3]], t: &[[u32; 3]]| -> f64 {
+            t.iter()
+                .map(|t| {
+                    let [a, b, c] = t.map(|i| glam::Vec3::from(v[i as usize]));
+                    0.5 * (b - a).cross(c - a).length() as f64
+                })
+                .sum()
+        };
+        let before = area(&verts, &tris_v);
+        let lost = (before - area(&game_mesh.pos, &game_mesh.tris)) / before.max(1e-30);
+        let holes = if lost > 1e-6 {
+            format!(
+                "\nHoles: {:.4}% of the surface was lost in the UV unwrap ({} triangles). Export with a higher --res, or report this as a bug.",
+                lost * 100.0,
+                tris_v.len().saturating_sub(game_mesh.tris.len())
+            )
+        } else {
+            String::new()
+        };
         let mut part_counts = std::collections::BTreeMap::<i32, usize>::new();
         for &pid in &game_mesh.tri_parts {
             *part_counts.entry(pid).or_insert(0) += 1;
@@ -472,7 +512,7 @@ pub fn run_game_export(
 
         let _ = writeln!(
             summary,
-            "GLB: {}\n{} vertices, {} triangles (from {}), {} part(s), {} maps at {} x {}, {:.2} mm/texel, {:.1} MB ({:.2} s){}\nParts: {}\nShape error: median {:.3} mm, 99% under {:.3} mm, largest {:.3} mm. Wrong part on {:.2}% of the surface. Facing the wrong way: {:.3}%.",
+            "GLB: {}\n{} vertices, {} triangles (from {}), {} part(s), {} maps at {} x {}, {:.2} mm/texel, {:.1} MB ({:.2} s){}\nParts: {}\nShape error: median {:.3} mm, 99% under {:.3} mm, largest {:.3} mm. Wrong part on {:.2}% of the surface. Facing the wrong way: {:.3}%.{}",
             out_abs.display(),
             game_mesh.pos.len(),
             game_mesh.tris.len(),
@@ -490,7 +530,8 @@ pub fn run_game_export(
             fid.p99 * 1000.0,
             fid.max * 1000.0,
             fid.wrong_part * 100.0,
-            fid.flipped * 100.0
+            fid.flipped * 100.0,
+            holes
         );
     }
     Ok((0, summary))
