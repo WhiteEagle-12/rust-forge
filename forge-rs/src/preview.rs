@@ -262,6 +262,11 @@ pub fn run_preview(
                     exposure: 1.0,
                     slice_n: [0.0, 0.0, 1.0],
                     slice_o: 0.0,
+                    light_mode: 0,
+                    sun_dir: Vec3::new(0.74, 0.643, 0.198),
+                    ground_y: tlo.y,
+                    ground_color: [0.07, 0.075, 0.065],
+                    tonemap: 0,
                 },
             );
             stamp_label(&mut img, px as usize, px as usize, lbl);
@@ -321,6 +326,11 @@ pub fn run_preview(
                     exposure: 1.0,
                     slice_n: [0.0, 0.0, 1.0],
                     slice_o: 0.0,
+                    light_mode: 0,
+                    sun_dir: Vec3::new(0.74, 0.643, 0.198),
+                    ground_y: tlo.y,
+                    ground_color: [0.07, 0.075, 0.065],
+                    tonemap: 0,
                 },
             );
             let lbl = format!("close {}: ({}, {}, {}) r={}", i + 1, cc.x, cc.y, cc.z, rr);
@@ -380,28 +390,115 @@ pub fn run_preview(
     Ok((if ok { 0 } else { 1 }, out_text))
 }
 
+pub struct ViewOptions {
+    pub out_path: Option<PathBuf>,
+    pub az: f32,
+    pub el: f32,
+    pub at: Option<String>,
+    pub mode: String,
+    pub width: u32,
+    pub height: u32,
+    pub fov_deg: f32,
+    pub lens_mm: Option<f32>,
+    pub margin: f32,
+    pub samples: u32,
+    pub axis: String,
+    pub offset: f32,
+    pub light: String,
+    pub sun: Option<String>,
+    pub ground_color: Option<String>,
+    pub tonemap: Option<String>,
+    pub compare: Option<PathBuf>,
+}
+
+fn load_png_rgb_resized(path: &Path, dst_w: usize, dst_h: usize) -> Result<Vec<u8>> {
+    let bytes = fs::read(path).with_context(|| format!("Cannot open compare image {}", path.display()))?;
+    let (sw, sh, src) = if bytes.starts_with(&[0xFF, 0xD8]) {
+        let mut dec = jpeg_decoder::Decoder::new(&bytes[..]);
+        let raw = dec.decode().with_context(|| format!("Failed to decode JPEG {}", path.display()))?;
+        let info = dec.info().ok_or_else(|| anyhow!("Missing JPEG info"))?;
+        let (sw, sh) = (info.width as usize, info.height as usize);
+        let mut src = vec![0u8; sw * sh * 3];
+        match info.pixel_format {
+            jpeg_decoder::PixelFormat::RGB24 => src.copy_from_slice(&raw[..sw * sh * 3]),
+            jpeg_decoder::PixelFormat::L8 => {
+                for i in 0..sw * sh {
+                    src[i * 3..i * 3 + 3].fill(raw[i]);
+                }
+            }
+            other => anyhow::bail!("Unsupported compare JPEG format: {other:?}"),
+        }
+        (sw, sh, src)
+    } else {
+        let mut dec = png::Decoder::new(std::io::Cursor::new(&bytes));
+        dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let mut reader = dec.read_info()?;
+        let mut raw = vec![0u8; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut raw)?;
+        let (sw, sh) = (info.width as usize, info.height as usize);
+        let mut src = vec![0u8; sw * sh * 3];
+        match info.color_type {
+            png::ColorType::Rgb => src.copy_from_slice(&raw[..sw * sh * 3]),
+            png::ColorType::Rgba => {
+                for i in 0..sw * sh {
+                    src[i * 3] = raw[i * 4];
+                    src[i * 3 + 1] = raw[i * 4 + 1];
+                    src[i * 3 + 2] = raw[i * 4 + 2];
+                }
+            }
+            png::ColorType::Grayscale => {
+                for i in 0..sw * sh {
+                    src[i * 3..i * 3 + 3].fill(raw[i]);
+                }
+            }
+            png::ColorType::GrayscaleAlpha => {
+                for i in 0..sw * sh {
+                    src[i * 3..i * 3 + 3].fill(raw[i * 2]);
+                }
+            }
+            other => anyhow::bail!("Unsupported compare PNG color type: {other:?}"),
+        }
+        (sw, sh, src)
+    };
+    if sw == dst_w && sh == dst_h {
+        return Ok(src);
+    }
+    let mut out = vec![0u8; dst_w * dst_h * 3];
+    for y in 0..dst_h {
+        let sy = (y * sh) / dst_h.max(1);
+        for x in 0..dst_w {
+            let sx = (x * sw) / dst_w.max(1);
+            let si = (sy * sw + sx) * 3;
+            let di = (y * dst_w + x) * 3;
+            out[di..di + 3].copy_from_slice(&src[si..si + 3]);
+        }
+    }
+    Ok(out)
+}
+
 pub fn run_view(
     eng: &mut GpuEngine,
     model_path: &Path,
     lib_dir: &Path,
-    out_name: &str,
-    az: f32,
-    el: f32,
-    at: Option<&str>,
-    mode_str: &str,
-    size: u32,
-    samples: u32,
-    axis: &str,
-    offset: f32,
+    opts: &ViewOptions,
 ) -> Result<(i32, String)> {
     let t0 = Instant::now();
     let model_abs = crate::canonical(model_path).unwrap_or_else(|_| model_path.to_path_buf());
-    let (round_n, rdir) = next_round_dir(&model_abs)?;
-    let model_name = model_abs.file_name().unwrap_or_default();
-    fs::copy(&model_abs, rdir.join(model_name))?;
+    let mode = mode_from_str(&opts.mode)?;
 
-    let mode = mode_from_str(mode_str)?;
-    let out_file = rdir.join(Path::new(out_name).file_name().unwrap_or_else(|| std::ffi::OsStr::new("view.png")));
+    let (round_n, out_file) = if let Some(ref explicit) = opts.out_path {
+        if let Some(parent) = explicit.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        (0u32, explicit.clone())
+    } else {
+        let (rn, rdir) = next_round_dir(&model_abs)?;
+        let model_name = model_abs.file_name().unwrap_or_default();
+        fs::copy(&model_abs, rdir.join(model_name))?;
+        (rn, rdir.join("view.png"))
+    };
 
     let mut model = eng.load_model(&model_abs, lib_dir, mode != MODE_SLICE)?;
     let (rep, tight) = run_check(eng, &mut model, 96, true);
@@ -410,49 +507,133 @@ pub fn run_view(
         None => anyhow::bail!("{}", rep.errors.first().cloned().unwrap_or_else(|| "Empty model".into())),
     };
     let (mut c, mut r) = (0.5 * (tlo + thi), 0.5 * (thi - tlo).length());
-    if let Some(spec) = at {
+    if let Some(ref spec) = opts.at {
         let (cc, rr, _, _) = parse_close_spec(spec)?;
         c = cc;
         r = rr;
     }
-    let slice_n = match axis {
+    let slice_n = match opts.axis.as_str() {
         "x" => [1.0, 0.0, 0.0],
         "y" => [0.0, 1.0, 0.0],
         _ => [0.0, 0.0, 1.0],
     };
 
+    let w = opts.width.max(16);
+    let h = opts.height.max(16);
+    let fov_deg = if let Some(lens) = opts.lens_mm {
+        let sensor_h = if w >= h { 36.0 * (h as f32 / w as f32) } else { 36.0 };
+        2.0 * (0.5 * sensor_h / lens.max(1.0)).atan().to_degrees()
+    } else {
+        opts.fov_deg
+    };
+    let light_mode = match opts.light.as_str() {
+        "outdoor" | "sun" | "day" => 1,
+        "studio" => 0,
+        other => anyhow::bail!("Unknown --light `{other}` (expected studio or outdoor)"),
+    };
+    let sun_dir = if let Some(ref spec) = opts.sun {
+        let vals: Vec<f32> = spec
+            .split(',')
+            .map(|s| s.trim().parse::<f32>())
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|_| anyhow!("Invalid --sun `{spec}` (expected AZ,EL in degrees)"))?;
+        if vals.len() != 2 {
+            anyhow::bail!("--sun `{spec}` needs 2 numbers: AZ,EL");
+        }
+        let (a, e) = (vals[0].to_radians(), vals[1].to_radians());
+        Vec3::new(a.sin() * e.cos(), e.sin(), a.cos() * e.cos())
+    } else {
+        // Default outdoor sun: azimuth 75 deg, elevation 40 deg (warm sun from front-right-above)
+        Vec3::new(0.740, 0.643, 0.198).normalize()
+    };
+    let ground_color = if let Some(ref spec) = opts.ground_color {
+        let vals: Vec<f32> = spec
+            .split(',')
+            .map(|s| s.trim().parse::<f32>())
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|_| anyhow!("Invalid --ground-color `{spec}` (expected R,G,B in 0..1)"))?;
+        if vals.len() != 3 {
+            anyhow::bail!("--ground-color `{spec}` needs 3 numbers: R,G,B");
+        }
+        [vals[0], vals[1], vals[2]]
+    } else {
+        [0.07, 0.075, 0.065]
+    };
+    let tonemap = match opts.tonemap.as_deref() {
+        Some("standard") => 0,
+        Some("filmic") => 1,
+        Some("agx") => 2,
+        Some(other) => anyhow::bail!("Unknown --tonemap `{other}` (expected standard, filmic, or agx)"),
+        None => if light_mode == 1 { 2 } else { 0 },
+    };
+
     let (img, _) = eng.render_view(
         &model,
         &ViewParams {
-            cam: orbit(c, r, az, el, 30.0, 1.12),
+            cam: orbit(c, r, opts.az, opts.el, fov_deg, opts.margin),
             target: c,
-            width: size,
-            height: size,
+            width: w,
+            height: h,
             mode,
-            fov_deg: 30.0,
-            samples,
+            fov_deg,
+            samples: opts.samples,
             ground: true,
             exposure: 1.0,
             slice_n,
-            slice_o: offset,
+            slice_o: opts.offset,
+            light_mode,
+            sun_dir,
+            ground_y: tlo.y.max(0.0).min(tlo.y + 0.01),
+            ground_color,
+            tonemap,
         },
     );
-    save_rgba_as_png(&out_file, &img, size, size)?;
+    save_rgba_as_png(&out_file, &img, w, h)?;
+
+    let mut extra_msg = String::new();
+    if let Some(ref ref_path) = opts.compare {
+        let ref_rgb = load_png_rgb_resized(ref_path, w as usize, h as usize)?;
+        let (wu, hu) = (w as usize, h as usize);
+        let mut ref_rgba = vec![255u8; wu * hu * 4];
+        for i in 0..wu * hu {
+            ref_rgba[i * 4] = ref_rgb[i * 3];
+            ref_rgba[i * 4 + 1] = ref_rgb[i * 3 + 1];
+            ref_rgba[i * 4 + 2] = ref_rgb[i * 3 + 2];
+        }
+        let mut ren_rgba = img;
+        stamp_label(&mut ref_rgba, wu, hu, "target");
+        stamp_label(&mut ren_rgba, wu, hu, "forge");
+        let mut cmp = vec![0u8; 2 * wu * hu * 3];
+        blit_rgba_to_rgb(&mut cmp, 2 * wu, &ref_rgba, wu, hu, 0, 0);
+        blit_rgba_to_rgb(&mut cmp, 2 * wu, &ren_rgba, wu, hu, wu, 0);
+        let stem = out_file.file_stem().and_then(|s| s.to_str()).unwrap_or("view");
+        let cmp_path = out_file.with_file_name(format!("{stem}_cmp.png"));
+        save_rgb_as_png(&cmp_path, &cmp, 2 * w, h)?;
+        let cmp_abs = crate::canonical(&cmp_path).unwrap_or(cmp_path);
+        extra_msg = format!("Compare: {}\n", cmp_abs.display());
+    }
 
     let secs = (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0;
-    append_log(
-        &model_abs,
-        &RoundLog {
-            round: round_n,
-            time: Local::now().format("%Y-%m-%dT%H:%M:%S%:z").to_string(),
-            ok: true,
-            seconds: secs,
-            errors: None,
-            warnings: None,
-            view: Some(true),
-        },
-    )?;
+    if round_n > 0 {
+        append_log(
+            &model_abs,
+            &RoundLog {
+                round: round_n,
+                time: Local::now().format("%Y-%m-%dT%H:%M:%S%:z").to_string(),
+                ok: true,
+                seconds: secs,
+                errors: None,
+                warnings: None,
+                view: Some(true),
+            },
+        )?;
+    }
 
     let out_abs = crate::canonical(&out_file).unwrap_or(out_file);
-    Ok((0, format!("Round {round_n} (single view, {secs:.2} s)\nImage: {}\n", out_abs.display())))
+    let hdr = if round_n > 0 {
+        format!("Round {round_n} (single view, {secs:.2} s)")
+    } else {
+        format!("View ({w}x{h}, {secs:.2} s)")
+    };
+    Ok((0, format!("{hdr}\nImage: {}\n{extra_msg}", out_abs.display())))
 }

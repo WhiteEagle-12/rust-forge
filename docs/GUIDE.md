@@ -11,7 +11,7 @@ Run the `forge` binary in `forge-rs/target/release/`. It finds `lib/` next to th
 | `forge check model.glsl` | free | Compiles the model, runs the checks and builds the export mesh to find loose pieces. Prints text only. Under 2 s. |
 | `forge preview model.glsl` | 1 round | Runs the checks, renders a labelled sheet of 9 views, saves the round in `rounds/NNN/` next to the model. Under 1 s. |
 | `forge preview model.glsl --close X,Y,Z,R` | same round | Also renders a close-up centred on a point, framing radius R. Add `,AZ,EL` to set the camera angle. Repeat `--close` for more. |
-| `forge view model.glsl -o a.png --az 120 --el 30 --at X,Y,Z,R --mode beauty` | 1 round | One image. Modes: `beauty`, `clay`, `albedo`, `normals`, `parts`, `steps`, `slice` (with `--axis x --offset 0.1`). |
+| `forge view model.glsl -o a.png --az 35 --el 14 --res 1024x768 --lens 50 --margin 0.80 --light outdoor` | 1 round | One image written directly to `-o`. Modes: `beauty`, `clay`, `albedo`, `normals`, `parts`, `steps`, `slice`. Supports `--light studio\|outdoor`, `--sun AZ,EL`, `--tonemap standard\|filmic\|agx`, and `--compare target.png` side-by-side output. |
 | `forge game model.glsl` | free | Exports `model.glb` for game engines and other 3D tools: a low-poly mesh with UV maps and baked maps (base colour, metal-rough, normal, emission). One named node for each part. The shape sets the triangle count (see below). About 2–15 s. |
 | `forge mesh model.glsl` | free | Same as `game`, with `--quality hero` and 4096 maps. |
 
@@ -42,7 +42,7 @@ float bump(vec3 p, Material m) {                  // optional: fine relief, in m
 
 - **Axes and units:** Y is up. +Z is the front. Units are metres. Use real sizes. Put the base of the object at y = 0.
 - **`map`** returns a `Field`: distance `d` (negative inside) and a `Material`.
-- **`Material`** fields: `color` (linear RGB), `rough`, `metal`, `sss`, `emit`, `trans` (glass), `part`, `coat`, `coatRough`, `sheen`, `aniso`. Make one with `mat(srgb, rough, metal)` or a preset such as `mBrass()`, then change fields.
+- **`Material`** fields: `color` (linear RGB), `rough`, `metal`, `sss`, `emit`, `emitColor` (linear RGB, independent of `color`), `trans` (glass), `part`, `coat`, `coatRough`, `sheen`, `aniso`. Make one with `mat(srgb, rough, metal)` or a preset such as `mBrass()`, then change fields. Use `mGlow(srgb, strength)` or `withEmit(m, srgb, strength)` so emissive surfaces stay saturated in bright daylight.
 - **Parts:** `withPart(m, 3.0)` tags a material. Each part number becomes one named mesh object (`// @part 3 name`). Use `m.part` in `finish` and `bump` to treat each part differently.
 - **`finish`** gets `Surf s`: `s.n` normal, `s.edge` (1 on convex edges), `s.crease` (1 in concave corners), `s.occ` (1 where occluded). Use them to put wear on edges and dirt in corners.
 - **Part axes:** parts with an axis point along +Y. For other axes, swizzle the point: `sdCylinder(p.yxz, ...)` lies along X, `p.xzy` along Z. `aimY(p, at, dir)` aims any +Y part along a direction.
@@ -91,18 +91,29 @@ Animals, plants and rock need soft forms with no visible seams.
 - **Surface wrap:** `opSurfaceWrap(baseD, maskD, thickness, offset)` lays a plate or strap of `thickness` on top of a part, trimmed where `maskD < 0` (Blender Shrinkwrap plus Solidify).
 - **Lettering:** `sdGlyph(uv, ch, stroke)` gives one character (`0-9`, `A-Z`, `-`, `.`, `/`) in a unit cell. Use `opEngrave` or `sdExtrusion` to cut or raise it on a plate.
 
-### Images: decals and heightmaps
+### Images: repeating textures, decals and PBR sets
 
-Bind up to four PNG images to slots 0 to 3. Put `// @decal 0 crest.png` in the model, or pass `--decal 0=crest.png` to `forge game` or `forge handoff`.
+Bind up to **12 PNG images** to slots `0..11`:
+- `// @tex 0 stone.png` — seamless repeating texture (`GL_REPEAT`) for tiled materials, walls, roofs, terrain, and PBR maps.
+- `// @decal 1 crest.png` (or `--decal 1=crest.png`) — clamped sticker (`GL_CLAMP_TO_EDGE`).
 
-- `sampleDecalPlanar(slot, p, origin, right, up, size)` projects an image onto the model like a sticker. It goes through the model, so limit it with `m.part` or a region.
-- `sampleDecalTriplanar(slot, p, s.n, repeatsPerMetre)` tiles an image from three sides.
-- `applyDecal(m, rgba, rough)` paints the sample by its alpha. A negative `rough` keeps the roughness.
-- `bumpHeightmap(slot, uv, metres)` in `bump()` gives relief from the red channel.
+Helpers:
+- `sampleTexTriplanar(slot, p, s.n, repeatsPerMetre)` / `sampleTexBox(slot, p, s.n, repeatsPerMetre)` — seamless repeating projection with upright +Y orientation (`sampleTexBox` keeps sharp corners).
+- `applyTex(m, rgba, rough)` / `applyPbrTriplanar(m, p, s.n, scale, albedoSlot, roughSlot, metalSlot)` — paint color (converting sRGB to linear) and optional linear roughness/metallic maps (`-1` to skip).
+- `bumpTexTriplanar(slot, p, repeatsPerMetre, heightMeters)` in `bump()` — automatic luminance relief using the surface normal `gBumpN`.
+- `sampleDecalPlanar(slot, p, origin, right, up, size)` — projects a clamped sticker onto a region.
+- `bumpHeightmap(slot, uv, metres)` in `bump()` — relief from the red channel.
 
 ```glsl
+// @tex 0 stone.png
 void finish(vec3 p, Surf s, inout Material m) {
-    if (m.part == 2.0) applyDecal(m, sampleDecalPlanar(0, p, vec3(0, 0.2, 0.1), vec3(1, 0, 0), vec3(0, 1, 0), vec2(0.06)), 0.4);
+    if (m.part == 1.0) {
+        applyTex(m, sampleTexTriplanar(0, p, s.n, 0.25), 0.82);
+        m.color *= mix(0.65, 1.0, 1.0 - s.occ); // layer analytic AO on top
+    }
+}
+float bump(vec3 p, Material m) {
+    return (m.part == 1.0) ? bumpTexTriplanar(0, p, 0.25, 0.035) : 0.0;
 }
 ```
 
@@ -123,6 +134,10 @@ void finish(vec3 p, Surf s, inout Material m) {
 | `forge game model.glsl --quality hero` | Sets how close the model is seen: `background`, `prop` (default) or `hero`. Forge uses as few triangles as keep the shape within 0.6%, 0.25% or 0.1% of the model's size. The normal map carries the smaller detail. |
 | `forge game model.glsl --max-error 0.5` | Keeps the shape within 0.5 mm instead, with as few triangles as that allows. |
 | `forge game model.glsl --tris 8000` | Uses exactly 8,000 triangles. If that breaks the shape, Forge stops above it and says so. |
+| `forge game model.glsl --atlas auto\|single\|part` | UV layout: `auto` (default) uses one atlas on small props and per-part atlases (up to `--tex` each, one glTF material per `@part`) whenever a single atlas would exceed 4 mm/texel. |
+| `forge game model.glsl --displace 1.0` | Displaces the dense mesh along surface normals by `bump()` before decimation, giving true silhouette relief (stone blocks, shingles, bark). |
+| `forge game model.glsl --bake-ao 0.35` | Multiplies analytic ambient occlusion into `base_color` for renderers (such as Cycles glTF import) that ignore glTF `occlusionTexture`. |
+| `forge game model.glsl --alpha-glass` | Exports glass with `alphaMode: BLEND` RGBA instead of `KHR_materials_transmission` for game engines that ignore transmission. |
 | `forge game model.glsl --lods 20000,8000,2000` | Writes `_lod0`, `_lod1` and `_lod2` GLB files with those triangle counts, and prints the triangles of each part. |
 | `forge game model.glsl --quads` | Also writes a quad-dominant `.obj` with `.mtl` and PBR maps. |
 | `forge handoff model.glsl -o rig_ready.blend` | Exports the model and builds a Blender file ready for rigging: one object per part, origins at the world origin, base at z = 0, full Principled materials, images packed. Add `--quads` for quad topology, or `--quadriflow N` for about N QuadriFlow quads per part. |

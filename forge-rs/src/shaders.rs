@@ -297,16 +297,22 @@ pub fn format_glsl_error(err: &str, model_name: &str) -> String {
     seen.join("\n")
 }
 
-/// Parse `// @decal <0..3> <path>` comments.
-pub fn parse_decal_directives(src: &str) -> Vec<(usize, String)> {
+/// Parse `// @decal <0..11> <path>` (clamped) and `// @tex <0..11> <path>` (repeating tile) comments.
+/// Returns `(slot, path, repeat)`.
+pub fn parse_decal_directives(src: &str) -> Vec<(usize, String, bool)> {
     let mut out = Vec::new();
     for line in src.lines() {
-        if let Some(pos) = line.find("@decal") {
-            let mut toks = line[pos + 6..].split_whitespace();
+        let found = line
+            .find("@tex")
+            .filter(|&p| line[p + 4..].starts_with(char::is_whitespace))
+            .map(|p| (p + 4, true))
+            .or_else(|| line.find("@decal").map(|p| (p + 6, false)));
+        if let Some((rest_start, repeat)) = found {
+            let mut toks = line[rest_start..].split_whitespace();
             if let (Some(slot_s), Some(path_s)) = (toks.next(), toks.next()) {
                 if let Ok(slot) = slot_s.parse::<usize>() {
-                    if slot < 4 {
-                        out.push((slot, path_s.to_string()));
+                    if slot < 12 {
+                        out.push((slot, path_s.to_string(), repeat));
                     }
                 }
             }
@@ -462,6 +468,9 @@ uniform float uSliceO;
 uniform vec3  uCoarseMin;
 uniform vec3  uCoarseInvSpan;
 uniform float uCoarseSafe; // 1.15 * coarse_cell_diag (0 = disabled)
+uniform int   uLightMode;  // 0 = studio, 1 = outdoor sun+sky
+uniform vec3  uSunDir;     // normalized direction toward sun (outdoor mode)
+uniform float uGroundY;    // ground plane Y coordinate (outdoor mode)
 
 // Projection uniforms (PASS_PROJECT)
 uniform float uEps;
@@ -632,10 +641,12 @@ void main() {
         if (hit.w <= 0.0) {
             // Check ground shadow if enabled
             if (uGround == 1 && rd.y < -1e-4) {
-                float tg = (BOUNDS_MIN.y - ro.y) / rd.y;
+                float gy = (uLightMode == 1) ? uGroundY : BOUNDS_MIN.y;
+                float tg = (gy - ro.y) / rd.y;
+                if (tg <= 0.0) { gShad[id] = vec4(1.0); return; }
                 vec3 gp = ro + rd * tg;
                 vec3 gCenter = 0.5 * (BOUNDS_MIN + BOUNDS_MAX);
-                floorFade = exp(-dot(gp.xz - gCenter.xz, gp.xz - gCenter.xz) / (0.9 * uScale * uScale));
+                floorFade = (uLightMode == 1) ? 1.0 : exp(-dot(gp.xz - gCenter.xz, gp.xz - gCenter.xz) / (0.9 * uScale * uScale));
                 if (floorFade < 0.002) {
                     gShad[id] = vec4(1.0, 1.0, 0.0, -1.0);
                     return;
@@ -643,9 +654,9 @@ void main() {
                 isFloor = true;
                 baseP = gp;
                 shRo = gp + vec3(0.0, 0.002 * uScale, 0.0);
-                shRd = panelDir(0);
+                shRd = (uLightMode == 1) ? normalize(uSunDir) : panelDir(0);
                 shT = 0.004 * uScale;
-                shK = 6.0;
+                shK = (uLightMode == 1) ? 14.0 : 6.0;
                 shRes = 1.0; shPh = 1e20;
                 shIdx = 0; shCount = 2; // 0 = floor shadow, 1 = contact single sample
                 q = shRo + shRd * shT;
@@ -658,14 +669,14 @@ void main() {
         } else {
             baseP = hit.xyz;
             gn = gGeom[id].xyz;
-            shRo = baseP + gn * (0.003 * uScale);
-            shRd = panelDir(0);
+            shRo = baseP + gn * ((uLightMode == 1 ? 0.005 : 0.003) * uScale);
+            shRd = (uLightMode == 1) ? normalize(uSunDir) : panelDir(0);
             shT = 0.004 * uScale;
-            shK = (uViewMode == 1) ? 8.0 : 7.0;
+            shK = (uLightMode == 1) ? 14.0 : ((uViewMode == 1) ? 8.0 : 7.0);
             shRes = 1.0; shPh = 1e20;
             shIdx = 0;
-            // Clay: 1 shadow (Key). Beauty: 3 panel shadows + 1 reflection shadow = 4!
-            shCount = (uViewMode == 1) ? 1 : 4;
+            // Clay or outdoor: 1 shadow ray. Studio beauty: 3 panel shadows + 1 reflection shadow = 4!
+            shCount = (uViewMode == 1 || uLightMode == 1) ? 1 : 4;
             q = shRo + shRd * shT;
             phase = 40;
             maxSteps = shCount * 142;
@@ -967,6 +978,7 @@ layout(std430, binding = 5) writeonly buffer BufMatN { vec4 gMatN[]; };
 layout(std430, binding = 6) writeonly buffer BufMatM { vec4 gMatM[]; };
 layout(std430, binding = 8) buffer BufGlass { uint gGlass[]; };
 layout(std430, binding = 9) writeonly buffer BufMatE { vec4 gMatE[]; }; // x=coat, y=coatRough, z=sheen, w=aniso
+layout(std430, binding = 12) writeonly buffer BufMatEmit { vec4 gMatEmit[]; }; // rgb=linear HDR emission radiance
 
 uniform int   uCount;
 uniform float uScale;
@@ -990,6 +1002,7 @@ void main() {
     Material m = map(p).m;
     float part = m.part;
     vec3 n = gn;
+    float bumpH = 0.0;
 
     if (uDoFinish == 1) {
         Surf s = Surf(gn, sv.x, sv.y, sv.z);
@@ -1002,6 +1015,7 @@ void main() {
         m.color = max(m.color, vec3(0.0));
 
 #ifdef FORGE_HAS_BUMP
+        gBumpN = gn;
         float e = (uBumpEps > 0.0) ? uBumpEps : max(0.5 * abs(sv.w), 5e-5 * uScale);
         float h0 = 0.0;
         vec3 bg = vec3(0.0);
@@ -1014,6 +1028,7 @@ void main() {
             if (k == 0) h0 = bh;
             else bg[k - 1] = (bh - h0) / e;
         }
+        bumpH = h0;
         n = safeNormalize(gn - (bg - gn * dot(gn, bg)));
 #endif
     } else {
@@ -1026,6 +1041,7 @@ void main() {
     gMatN[id] = vec4(n, m.rough);
     gMatM[id] = vec4(m.sss, m.emit, m.trans, m.part);
     gMatE[id] = vec4(saturate(m.coat), clamp(m.coatRough, 0.01, 1.0), saturate(m.sheen), clamp(m.aniso, -0.95, 0.95));
+    gMatEmit[id] = vec4(max(materialEmit(m), vec3(0.0)), bumpH);
 
     if (uRecordGlass == 1 && m.trans > 0.5) {
         uint slot = atomicAdd(gGlass[0], 1u);
@@ -1048,6 +1064,7 @@ layout(std430, binding = 5) readonly buffer BufMatC  { vec4 gMatC[]; };
 layout(std430, binding = 6) readonly buffer BufMatN  { vec4 gMatN[]; };
 layout(std430, binding = 7) readonly buffer BufMatM  { vec4 gMatM[]; };
 layout(std430, binding = 9) readonly buffer BufMatE  { vec4 gMatE[]; }; // x=coat, y=coatRough, z=sheen, w=aniso
+layout(std430, binding = 12) readonly buffer BufMatEmit { vec4 gMatEmit[]; }; // rgb=linear HDR emission radiance
 
 uniform ivec2 uRes;
 uniform vec3  uCam;
@@ -1060,6 +1077,9 @@ uniform int   uGround;
 uniform float uExposure;
 uniform float uScale;
 uniform int   uGlassPass;  // 0 = primary shade+accum, 1 = add glass behind-contribution
+uniform int   uLightMode;  // 0 = studio, 1 = outdoor sun+sky
+uniform vec3  uSunDir;
+uniform vec3  uGroundColor;
 
 const float PI = 3.141592653589793;
 const float TAU = 6.283185307179586;
@@ -1116,7 +1136,46 @@ vec3 studio(vec3 w) {
     return c;
 }
 
-vec3 shadeBeauty(vec3 gn, vec3 n, vec3 v, vec3 baseCol, float rough, float metal, float sss, float emit, float trans, float ao, vec4 sh, vec4 ext) {
+vec3 skyEnv(vec3 w) {
+    vec3 sky = mix(vec3(0.58, 0.70, 0.90), vec3(0.10, 0.28, 0.72), saturate(w.y / 0.35));
+    return mix(uGroundColor * 1.4, sky, smoothstep(-0.08, 0.08, w.y));
+}
+
+vec3 shadeOutdoor(vec3 gn, vec3 n, vec3 v, vec3 baseCol, float rough, float metal, float sss, vec3 emitRgb, float trans, float ao, vec4 sh, vec4 ext) {
+    vec3 f0 = mix(vec3(0.04), baseCol, metal);
+    vec3 diffC = baseCol * (1.0 - metal) * (1.0 - trans);
+    vec3 sunL = normalize(uSunDir);
+    vec3 sunRad = 4.0 * vec3(1.0, 0.92, 0.80);
+    float wrap = 0.25 * sss;
+    float nl = saturate((dot(n, sunL) + wrap) / (1.0 + wrap));
+    // Direct warm sun
+    vec3 col = diffC * sunRad * nl * sh.x / PI;
+    // Sky + ground bounce hemisphere ambient
+    vec3 skyAmb = mix(vec3(0.58, 0.70, 0.90), vec3(0.18, 0.36, 0.74), 0.55);
+    vec3 gndAmb = uGroundColor * (1.6 + 1.2 * saturate(sunL.y));
+    vec3 hemi = mix(gndAmb, skyAmb, saturate(0.5 + 0.5 * n.y));
+    col += diffC * hemi * ao;
+    // Specular: direct sun GGX + environment reflection
+    float a = max(rough * rough, 0.012);
+    float nv = max(dot(n, v), 0.001);
+    vec3 h = normalize(sunL + v);
+    float nh = max(dot(n, h), 0.0), vh = max(dot(v, h), 0.0);
+    float a2 = a * a, dDen = nh * nh * (a2 - 1.0) + 1.0;
+    float ggxD = a2 / max(PI * dDen * dDen, 1e-6);
+    vec3 sunSpec = sunRad * fresnelS(vh, f0) * ggxD * smithV(nv, nl, a) * nl * sh.x;
+    vec3 refl = reflect(-v, n);
+    vec3 envSpec = mix(skyEnv(refl), hemi, rough * rough) * fresnelS(nv, f0) * (1.0 - 0.5 * rough);
+    col += (sunSpec + envSpec * ao) * (1.0 - 0.5 * trans);
+    if (ext.x > 0.005) {
+        float fc = ext.x * (0.04 + 0.96 * pow(1.0 - nv, 5.0));
+        col = col * (1.0 - fc) + skyEnv(refl) * fc * ao;
+    }
+    col += emitRgb;
+    return col;
+}
+
+vec3 shadeBeauty(vec3 gn, vec3 n, vec3 v, vec3 baseCol, float rough, float metal, float sss, vec3 emitRgb, float trans, float ao, vec4 sh, vec4 ext) {
+    if (uLightMode == 1) return shadeOutdoor(gn, n, v, baseCol, rough, metal, sss, emitRgb, trans, ao, sh, ext);
     float coat = ext.x, coatRough = ext.y, sheen = ext.z, aniso = ext.w;
     vec3 f0 = mix(vec3(0.04), baseCol, metal);
     vec3 diffC = baseCol * (1.0 - metal) * (1.0 - trans);
@@ -1195,7 +1254,7 @@ vec3 shadeBeauty(vec3 gn, vec3 n, vec3 v, vec3 baseCol, float rough, float metal
         col += coat * (cspec / float(CCNT)) * mix(0.2, 1.0, vis) * ao;
     }
 
-    col += baseCol * emit;
+    col += emitRgb;
     return col;
 }
 
@@ -1215,7 +1274,9 @@ void main() {
     vec3 rd = normalize(fw + uTanHalfFov * (uv.x * rt + uv.y * up));
 
     float vg = 1.0 - 0.35 * dot(uv, uv) * 0.5;
-    vec3 bg = (uViewMode == 0 ? vec3(0.105) : vec3(0.30)) * vg;
+    vec3 bg = (uLightMode == 1 && uViewMode == 0)
+        ? mix(vec3(0.58, 0.70, 0.90), vec3(0.10, 0.28, 0.72), saturate(rd.y / 0.35))
+        : (uViewMode == 0 ? vec3(0.105) : vec3(0.30)) * vg;
 
     if (uViewMode == 6) {
         float d = gHit[px].w;
@@ -1233,6 +1294,7 @@ void main() {
     vec4 mn = gMatN[px];
     vec4 mm = gMatM[px];
     vec4 me = gMatE[px];
+    vec3 memit = gMatEmit[px].rgb;
 
     if (uGlassPass == 1) {
         if (sh.w < 1.5) return; // not a glass pixel (GLASS_PREP writes 2.0)
@@ -1241,7 +1303,7 @@ void main() {
             if (mm.z > 0.5) {
                 behind = bg;
             } else {
-                vec3 bcol = shadeBeauty(gm.xyz, gm.xyz, -rd, mc.rgb, mn.w, mc.a, mm.x, mm.y, mm.z, gm.w, vec4(1.0), me);
+                vec3 bcol = shadeBeauty(gm.xyz, gm.xyz, -rd, mc.rgb, mn.w, mc.a, mm.x, memit, mm.z, gm.w, vec4(1.0), me);
                 behind = 0.22 * bcol;
             }
         }
@@ -1273,12 +1335,21 @@ void main() {
         } else if (uViewMode == 5) {
             col = partColor(mm.w) * (0.35 + 0.65 * max(dot(gn, normalize(vec3(-0.4, 0.8, 0.6))), 0.0));
         } else {
-            col = shadeBeauty(gn, mn.xyz, -rd, mc.rgb, mn.w, mc.a, mm.x, mm.y, mm.z, gm.w, sh, me);
+            col = shadeBeauty(gn, mn.xyz, -rd, mc.rgb, mn.w, mc.a, mm.x, memit, mm.z, gm.w, sh, me);
         }
     } else if (uGround == 1 && uViewMode <= 1 && sh.w < -0.5) {
-        float floorFade = sh.z;
-        vec3 floorC = (uViewMode == 0 ? bg : vec3(0.42)) * (0.30 + 0.70 * sh.x) * (0.45 + 0.55 * sh.y);
-        col = mix(bg, floorC, floorFade);
+        if (uLightMode == 1 && uViewMode == 0) {
+            vec3 sunL = normalize(uSunDir);
+            vec3 sunRad = 4.0 * vec3(1.0, 0.92, 0.80);
+            vec3 skyAmb = mix(vec3(0.58, 0.70, 0.90), vec3(0.18, 0.36, 0.74), 0.55);
+            vec3 direct = uGroundColor * sunRad * max(sunL.y, 0.0) * sh.x / PI;
+            vec3 ambient = uGroundColor * skyAmb * mix(0.65, 1.0, sh.y);
+            col = direct + ambient;
+        } else {
+            float floorFade = sh.z;
+            vec3 floorC = (uViewMode == 0 ? bg : vec3(0.42)) * (0.30 + 0.70 * sh.x) * (0.45 + 0.55 * sh.y);
+            col = mix(bg, floorC, floorFade);
+        }
     }
 
     // For uGlassPass==0, store linear col in gAccum if glass is pending, or final display RGB directly!
@@ -1344,10 +1415,27 @@ uniform ivec2 uRes;
 uniform float uInvSamples;
 uniform float uExposure;
 uniform int   uViewMode;
+uniform int   uTonemap; // 0 = standard, 1 = filmic, 2 = agx
 
 vec3 saturate(vec3 x) { return clamp(x, vec3(0.0), vec3(1.0)); }
 vec3 displayRGB(vec3 c) { return mix(12.92 * c, 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c)); }
 vec3 filmic(vec3 c) { return saturate((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14)); }
+vec3 agxApprox(vec3 val) {
+    const mat3 agx_mat = mat3(
+        0.842479062253094,  0.0423282422610123, 0.0423756549057051,
+        0.0784335999999992, 0.878468636469772,  0.0784336,
+        0.0792237451477643, 0.0791661274605434, 0.879142973793104);
+    const mat3 agx_mat_inv = mat3(
+        1.19687900512017,   -0.0528968517574562, -0.0529716355144438,
+       -0.0980208811401368,  1.15190312990417,   -0.0980434501171241,
+       -0.0990297440797205, -0.0989611768448433,  1.15107367264116);
+    val = agx_mat * max(val, vec3(1e-6));
+    val = clamp((log2(val) + 12.47393) / 16.5, 0.0, 1.0);
+    vec3 x2 = val * val, x4 = x2 * x2;
+    val = 15.5 * x4 * x2 - 40.14 * x4 * val + 31.96 * x4 - 6.868 * x2 * val + 0.4298 * x2 + 0.1191 * val - 0.00232;
+    val = agx_mat_inv * val;
+    return clamp(pow(max(val, vec3(0.0)), vec3(2.2)), 0.0, 1.0);
+}
 
 void main() {
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
@@ -1355,8 +1443,10 @@ void main() {
     int px = gid.y * uRes.x + gid.x;
     vec4 v = gAccum[px];
     vec3 c = v.rgb * uInvSamples;
-    if (uViewMode == 0) c = saturate(c * uExposure);
-    else if (uViewMode == 1) c = filmic(c * uExposure);
+    if (uViewMode == 0) {
+        vec3 e = c * uExposure;
+        c = (uTonemap == 2) ? agxApprox(e) : (uTonemap == 1 ? filmic(e) : saturate(e));
+    } else if (uViewMode == 1) c = filmic(c * uExposure);
     else c = saturate(c);
     if (uViewMode != 3 && uViewMode != 6) c = displayRGB(c);
     c = clamp(c, 0.0, 1.0);

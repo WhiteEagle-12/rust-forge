@@ -30,6 +30,35 @@ fn encode_png(rgb: &[u8], size: u32) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+fn encode_png_rgba(rgba: &[u8], size: u32) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(rgba.len() / 3);
+    let mut enc = png::Encoder::new(&mut out, size, size);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.set_compression(png::Compression::Fast);
+    enc.set_filter(png::FilterType::Sub);
+    let mut w = enc.write_header()?;
+    w.write_image_data(rgba)?;
+    w.finish()?;
+    Ok(out)
+}
+
+fn glass_base_rgba(base_rgb: &[u8], trans_rgb: Option<&[u8]>) -> Vec<u8> {
+    let npix = base_rgb.len() / 3;
+    let mut out = Vec::with_capacity(npix * 4);
+    for i in 0..npix {
+        let a = match trans_rgb {
+            Some(t) => (255u8.saturating_sub(t[i * 3])).max(40),
+            None => 64,
+        };
+        out.push(base_rgb[i * 3]);
+        out.push(base_rgb[i * 3 + 1]);
+        out.push(base_rgb[i * 3 + 2]);
+        out.push(a);
+    }
+    out
+}
+
 struct Blob {
     bin: Vec<u8>,
     views: Vec<Value>,
@@ -92,6 +121,17 @@ impl Blob {
 /// If `save_maps` is true, each map is also saved as `<stem>_<name>.png` next to `path`
 /// (`coat_sheen` is saved whenever it is present).
 pub fn write_glb(path: &Path, mesh: &GameMesh, maps: &BakedMaps, names: &PartNames, save_maps: bool) -> Result<u64> {
+    write_glb_opts(path, mesh, maps, names, save_maps, false)
+}
+
+pub fn write_glb_opts(
+    path: &Path,
+    mesh: &GameMesh,
+    maps: &BakedMaps,
+    names: &PartNames,
+    save_maps: bool,
+    alpha_glass: bool,
+) -> Result<u64> {
     let n = mesh.pos.len();
     ensure!(mesh.nrm.len() == n && mesh.tan.len() == n && mesh.uv.len() == n, "mesh vertex arrays differ in length");
     ensure!(mesh.tri_parts.len() == mesh.tris.len() && mesh.tri_glass.len() == mesh.tris.len(), "mesh triangle arrays differ in length");
@@ -206,13 +246,22 @@ pub fn write_glb(path: &Path, mesh: &GameMesh, maps: &BakedMaps, names: &PartNam
     }
 
     // Images live in the binary buffer after the geometry.
-    let image_json: Vec<Value> = images
+    let mut image_json: Vec<Value> = images
         .iter()
         .zip(&pngs)
         .take(n_tex)
         .map(|((name, _), png)| json!({ "name": name, "mimeType": "image/png", "bufferView": blob.view(png, None) }))
         .collect();
-    let textures: Vec<Value> = (0..n_tex).map(|i| json!({ "source": i, "sampler": 0 })).collect();
+    let alpha_glass_tex = if any_glass && alpha_glass {
+        let rgba = glass_base_rgba(&maps.base_color, maps.transmission.as_deref());
+        let png = encode_png_rgba(&rgba, maps.size).context("could not encode alpha glass map")?;
+        let idx = image_json.len();
+        image_json.push(json!({ "name": "glass_alpha", "mimeType": "image/png", "bufferView": blob.view(&png, None) }));
+        Some(idx)
+    } else {
+        None
+    };
+    let textures: Vec<Value> = (0..image_json.len()).map(|i| json!({ "source": i, "sampler": 0 })).collect();
 
     // Materials.
     let mut ext_used: Vec<&str> = Vec::new();
@@ -252,13 +301,18 @@ pub fn write_glb(path: &Path, mesh: &GameMesh, maps: &BakedMaps, names: &PartNam
     if any_glass {
         let mut glass = surface;
         glass["name"] = json!("glass");
-        let mut trans = json!({ "transmissionFactor": 1.0 });
-        if let Some(i) = trans_tex {
-            trans["transmissionTexture"] = json!({ "index": i });
+        if let Some(ai) = alpha_glass_tex {
+            glass["pbrMetallicRoughness"]["baseColorTexture"] = json!({ "index": ai });
+            glass["alphaMode"] = json!("BLEND");
+        } else {
+            let mut trans = json!({ "transmissionFactor": 1.0 });
+            if let Some(i) = trans_tex {
+                trans["transmissionTexture"] = json!({ "index": i });
+            }
+            glass["extensions"]["KHR_materials_transmission"] = trans;
+            glass["extensions"]["KHR_materials_ior"] = json!({ "ior": 1.5 });
+            ext_used.extend(["KHR_materials_transmission", "KHR_materials_ior"]);
         }
-        glass["extensions"]["KHR_materials_transmission"] = trans;
-        glass["extensions"]["KHR_materials_ior"] = json!({ "ior": 1.5 });
-        ext_used.extend(["KHR_materials_transmission", "KHR_materials_ior"]);
         materials.push(glass);
     }
     ext_used.sort_unstable();
@@ -288,6 +342,302 @@ pub fn write_glb(path: &Path, mesh: &GameMesh, maps: &BakedMaps, names: &PartNam
         js.push(b' ');
     }
 
+    let total = 12 + 8 + js.len() + 8 + blob.bin.len();
+    ensure!(total <= u32::MAX as usize, "the GLB would be {total} bytes, over the 4 GB format limit");
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(b"glTF");
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&(total as u32).to_le_bytes());
+    out.extend_from_slice(&(js.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"JSON");
+    out.extend_from_slice(&js);
+    out.extend_from_slice(&(blob.bin.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"BIN\0");
+    out.extend_from_slice(&blob.bin);
+    std::fs::write(path, &out).with_context(|| format!("could not write {}", path.display()))?;
+    Ok(total as u64)
+}
+
+/// Writes multiple per-part meshes, each with its own UV atlas and baked PBR map set, into one
+/// glTF 2.0 `.glb`. Each part gets its own named glTF material (`<name>`, plus `<name>_glass` if
+/// transmissive) and only includes optional maps (emission, transmission, coat/sheen) used by that part.
+pub fn write_glb_parts(
+    path: &Path,
+    parts: &[(i32, GameMesh, BakedMaps)],
+    names: &PartNames,
+    save_maps: bool,
+    alpha_glass: bool,
+) -> Result<u64> {
+    ensure!(!parts.is_empty(), "no parts to export");
+
+    struct PartPlan<'a> {
+        pid: i32,
+        name: String,
+        mesh: &'a GameMesh,
+        size: u32,
+        images: Vec<(&'a str, Vec<u8>, bool)>, // (name, bytes, is_rgba)
+        trans_idx: Option<usize>,
+        alpha_glass_idx: Option<usize>,
+        emit_idx: Option<(usize, f32)>,
+        coat_idx: Option<usize>,
+        sheen_idx: Option<usize>,
+    }
+
+    let srgb_lut: Vec<u8> = (0..=255u32)
+        .map(|b| {
+            let l = b as f32 / 255.0;
+            let s = if l <= 0.003_130_8 { 12.92 * l } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
+            (s * 255.0).round() as u8
+        })
+        .collect();
+
+    let mut plans: Vec<PartPlan<'_>> = Vec::with_capacity(parts.len());
+    for (pid, mesh, maps) in parts {
+        let n = mesh.pos.len();
+        ensure!(mesh.nrm.len() == n && mesh.tan.len() == n && mesh.uv.len() == n, "part {pid} mesh vertex arrays differ in length");
+        ensure!(mesh.tri_parts.len() == mesh.tris.len() && mesh.tri_glass.len() == mesh.tris.len(), "part {pid} triangle arrays differ in length");
+        ensure!(maps.size > 0, "part {pid} texture size is 0");
+        let px = maps.size as usize * maps.size as usize * 3;
+        ensure!(maps.base_color.len() == px && maps.orm.len() == px && maps.normal.len() == px, "part {pid} map size mismatch");
+
+        let pname = names.get(pid).cloned().unwrap_or_else(|| format!("part{pid}"));
+        let any_glass = mesh.tri_glass.iter().any(|&g| g);
+        let mut images: Vec<(&str, Vec<u8>, bool)> = vec![
+            ("base_color", maps.base_color.clone(), false),
+            ("orm", maps.orm.clone(), false),
+            ("normal", maps.normal.clone(), false),
+        ];
+        let trans_idx = (!alpha_glass)
+            .then(|| maps.transmission.as_ref())
+            .flatten()
+            .map(|t| {
+                images.push(("transmission", t.clone(), false));
+                images.len() - 1
+            });
+        let alpha_glass_idx = (any_glass && alpha_glass).then(|| {
+            let rgba = glass_base_rgba(&maps.base_color, maps.transmission.as_deref());
+            images.push(("glass_alpha", rgba, true));
+            images.len() - 1
+        });
+        let emit_idx = maps.emission.as_ref().map(|(e, s)| {
+            images.push(("emission", e.clone(), false));
+            (images.len() - 1, *s)
+        });
+        let (max_coat, max_sheen) = maps
+            .coat_sheen
+            .as_ref()
+            .map(|cs| cs.chunks_exact(3).fold((0u8, 0u8), |(c, s), p| (c.max(p[0]), s.max(p[2]))))
+            .unwrap_or((0, 0));
+        let coat_idx = (max_coat > 2).then(|| {
+            images.push(("coat_sheen", maps.coat_sheen.as_ref().unwrap().clone(), false));
+            images.len() - 1
+        });
+        let sheen_idx = (max_sheen > 2).then(|| {
+            let sheen_rgb: Vec<u8> = maps
+                .coat_sheen
+                .as_ref()
+                .unwrap()
+                .chunks_exact(3)
+                .flat_map(|p| [srgb_lut[p[2] as usize]; 3])
+                .collect();
+            images.push(("sheen", sheen_rgb, false));
+            images.len() - 1
+        });
+
+        plans.push(PartPlan {
+            pid: *pid,
+            name: pname,
+            mesh,
+            size: maps.size,
+            images,
+            trans_idx,
+            alpha_glass_idx,
+            emit_idx,
+            coat_idx,
+            sheen_idx,
+        });
+    }
+
+    // Encode all PNGs across all parts in parallel.
+    let flat_jobs: Vec<(usize, usize)> = plans
+        .iter()
+        .enumerate()
+        .flat_map(|(pi, pl)| (0..pl.images.len()).map(move |ii| (pi, ii)))
+        .collect();
+    let encoded_flat: Vec<Vec<u8>> = flat_jobs
+        .par_iter()
+        .map(|&(pi, ii)| {
+            let (nm, ref data, is_rgba) = plans[pi].images[ii];
+            let res = if is_rgba {
+                encode_png_rgba(data, plans[pi].size)
+            } else {
+                encode_png(data, plans[pi].size)
+            };
+            res.with_context(|| format!("could not encode {} for part {}", nm, plans[pi].name))
+        })
+        .collect::<Result<_>>()?;
+
+    let mut blob = Blob { bin: Vec::new(), views: Vec::new(), accessors: Vec::new() };
+    let mut meshes = Vec::new();
+    let mut nodes = Vec::new();
+    let mut materials = Vec::new();
+    let mut image_json = Vec::new();
+    let mut textures = Vec::new();
+    let mut ext_used: Vec<&str> = Vec::new();
+
+    // First emit all geometry so binary layout matches write_glb.
+    let mut part_mat_bases: Vec<(usize, Option<usize>)> = Vec::with_capacity(plans.len());
+    let mut next_tex = 0usize;
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
+
+    for pl in &plans {
+        let base_tex = next_tex;
+        next_tex += pl.images.len();
+
+        let mut surface = json!({
+            "name": pl.name,
+            "pbrMetallicRoughness": {
+                "baseColorTexture": { "index": base_tex },
+                "metallicRoughnessTexture": { "index": base_tex + 1 },
+            },
+            "occlusionTexture": { "index": base_tex + 1, "strength": 1.0 },
+            "normalTexture": { "index": base_tex + 2 },
+        });
+        if let Some((i, strength)) = pl.emit_idx {
+            surface["emissiveTexture"] = json!({ "index": base_tex + i });
+            surface["emissiveFactor"] = json!([1.0, 1.0, 1.0]);
+            surface["extensions"]["KHR_materials_emissive_strength"] = json!({ "emissiveStrength": strength });
+            ext_used.push("KHR_materials_emissive_strength");
+        }
+        if let Some(i) = pl.coat_idx {
+            surface["extensions"]["KHR_materials_clearcoat"] = json!({
+                "clearcoatFactor": 1.0,
+                "clearcoatTexture": { "index": base_tex + i },
+                "clearcoatRoughnessFactor": 1.0,
+                "clearcoatRoughnessTexture": { "index": base_tex + i },
+            });
+            ext_used.push("KHR_materials_clearcoat");
+        }
+        if let Some(i) = pl.sheen_idx {
+            surface["extensions"]["KHR_materials_sheen"] = json!({
+                "sheenColorFactor": [0.85, 0.85, 0.85],
+                "sheenColorTexture": { "index": base_tex + i },
+                "sheenRoughnessFactor": 0.55,
+            });
+            ext_used.push("KHR_materials_sheen");
+        }
+        let opaque_mat = materials.len();
+        materials.push(surface.clone());
+
+        let any_glass = pl.mesh.tri_glass.iter().any(|&g| g);
+        let glass_mat = if any_glass {
+            let mut glass = surface;
+            glass["name"] = json!(format!("{}_glass", pl.name));
+            if let Some(ai) = pl.alpha_glass_idx {
+                glass["pbrMetallicRoughness"]["baseColorTexture"] = json!({ "index": base_tex + ai });
+                glass["alphaMode"] = json!("BLEND");
+            } else {
+                let mut trans = json!({ "transmissionFactor": 1.0 });
+                if let Some(i) = pl.trans_idx {
+                    trans["transmissionTexture"] = json!({ "index": base_tex + i });
+                }
+                glass["extensions"]["KHR_materials_transmission"] = trans;
+                glass["extensions"]["KHR_materials_ior"] = json!({ "ior": 1.5 });
+                ext_used.extend(["KHR_materials_transmission", "KHR_materials_ior"]);
+            }
+            let gm = materials.len();
+            materials.push(glass);
+            Some(gm)
+        } else {
+            None
+        };
+        part_mat_bases.push((opaque_mat, glass_mat));
+    }
+
+    for (pi, pl) in plans.iter().enumerate() {
+        let mesh = pl.mesh;
+        let (opaque_mat, glass_mat) = part_mat_bases[pi];
+        let mut groups: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
+        for (t, &g) in mesh.tri_glass.iter().enumerate() {
+            groups[g as usize].push(t as u32);
+        }
+        let mut prims = Vec::new();
+        let mut remap = vec![u32::MAX; mesh.pos.len()];
+        for (gi, sel) in groups.iter().enumerate() {
+            if sel.is_empty() {
+                continue;
+            }
+            let mat_idx = if gi == 1 { glass_mat.unwrap_or(opaque_mat) } else { opaque_mat };
+            let mut used: Vec<u32> = Vec::new();
+            let mut idx = Vec::with_capacity(sel.len() * 3);
+            for &t in sel {
+                for &v in &mesh.tris[t as usize] {
+                    if remap[v as usize] == u32::MAX {
+                        remap[v as usize] = used.len() as u32;
+                        used.push(v);
+                    }
+                    idx.push(remap[v as usize]);
+                }
+            }
+            let pos: Vec<[f32; 3]> = used.iter().map(|&v| mesh.pos[v as usize]).collect();
+            let nrm: Vec<[f32; 3]> = used.iter().map(|&v| mesh.nrm[v as usize]).collect();
+            let tan: Vec<[f32; 4]> = used.iter().map(|&v| mesh.tan[v as usize]).collect();
+            let uv: Vec<[f32; 2]> = used.iter().map(|&v| [mesh.uv[v as usize][0], 1.0 - mesh.uv[v as usize][1]]).collect();
+            for &v in &used {
+                remap[v as usize] = u32::MAX;
+            }
+            let attrs = json!({
+                "POSITION": blob.floats(&pos, "VEC3", true),
+                "NORMAL": blob.floats(&nrm, "VEC3", false),
+                "TANGENT": blob.floats(&tan, "VEC4", false),
+                "TEXCOORD_0": blob.floats(&uv, "VEC2", false),
+            });
+            prims.push(json!({ "attributes": attrs, "indices": blob.indices(&idx), "material": mat_idx }));
+        }
+        let _ = pl.pid;
+        meshes.push(json!({ "name": pl.name, "primitives": prims }));
+        nodes.push(json!({ "name": pl.name, "mesh": meshes.len() - 1 }));
+    }
+
+    for (job_idx, &(pi, ii)) in flat_jobs.iter().enumerate() {
+        let png = &encoded_flat[job_idx];
+        let (img_name, _, _) = &plans[pi].images[ii];
+        let full_name = format!("{}_{}", plans[pi].name, img_name);
+        if save_maps {
+            let p = path.with_file_name(format!("{stem}_{full_name}.png"));
+            std::fs::write(&p, png).with_context(|| format!("could not write {}", p.display()))?;
+        }
+        let src_idx = image_json.len();
+        image_json.push(json!({ "name": full_name, "mimeType": "image/png", "bufferView": blob.view(png, None) }));
+        textures.push(json!({ "source": src_idx, "sampler": 0 }));
+    }
+
+    ext_used.sort_unstable();
+    ext_used.dedup();
+    while blob.bin.len() % 4 != 0 {
+        blob.bin.push(0);
+    }
+    let mut doc = json!({
+        "asset": { "version": "2.0", "generator": "Forge" },
+        "scene": 0,
+        "scenes": [{ "nodes": (0..nodes.len()).collect::<Vec<_>>() }],
+        "nodes": nodes,
+        "meshes": meshes,
+        "materials": materials,
+        "textures": textures,
+        "images": image_json,
+        "samplers": [{ "magFilter": 9729, "minFilter": 9987, "wrapS": 33071, "wrapT": 33071 }],
+        "accessors": blob.accessors,
+        "bufferViews": blob.views,
+        "buffers": [{ "byteLength": blob.bin.len() }],
+    });
+    if !ext_used.is_empty() {
+        doc["extensionsUsed"] = json!(ext_used);
+    }
+    let mut js = serde_json::to_vec(&doc)?;
+    while js.len() % 4 != 0 {
+        js.push(b' ');
+    }
     let total = 12 + 8 + js.len() + 8 + blob.bin.len();
     ensure!(total <= u32::MAX as usize, "the GLB would be {total} bytes, over the 4 GB format limit");
     let mut out = Vec::with_capacity(total);

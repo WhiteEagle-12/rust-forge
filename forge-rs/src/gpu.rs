@@ -43,6 +43,11 @@ pub struct ViewParams {
     pub exposure: f32,
     pub slice_n: [f32; 3],
     pub slice_o: f32,
+    pub light_mode: i32,
+    pub sun_dir: Vec3,
+    pub ground_y: f32,
+    pub ground_color: [f32; 3],
+    pub tonemap: i32,
 }
 
 pub struct LoadedModel {
@@ -67,6 +72,8 @@ pub struct BakedPoints {
     pub ao: Vec<f32>,
     pub sss: Vec<f32>,
     pub emit: Vec<f32>,
+    pub emit_rgb: Vec<[f32; 3]>,
+    pub bump_h: Vec<f32>,
     pub trans: Vec<f32>,
     pub part: Vec<i32>,
     pub coat: Vec<f32>,
@@ -110,7 +117,7 @@ impl GrowBuf {
 pub struct GpuEngine {
     pub egl: EglContext,
     noise_tex: GLuint,
-    decal_tex: [GLuint; 4],
+    decal_tex: [GLuint; 12],
     dummy_decal: GLuint,
     coarse_tex: GLuint,
     coarse_dim: [usize; 3],
@@ -145,6 +152,7 @@ pub struct GpuEngine {
     b_mat_n: GrowBuf,
     b_mat_m: GrowBuf,
     b_mat_e: GrowBuf,
+    b_mat_emit: GrowBuf,
     b_accum: GrowBuf,
     b_rgba: GrowBuf,
     b_extra: GrowBuf,
@@ -184,6 +192,7 @@ impl Drop for GpuEngine {
         self.b_mat_n.destroy(gl);
         self.b_mat_m.destroy(gl);
         self.b_mat_e.destroy(gl);
+        self.b_mat_emit.destroy(gl);
         self.b_accum.destroy(gl);
         self.b_rgba.destroy(gl);
         self.b_extra.destroy(gl);
@@ -247,7 +256,7 @@ impl GpuEngine {
         }
         gl.delete_program(noise_prog);
 
-        // 1x1 transparent dummy decal texture bound to units 2..5 by default
+        // 1x1 transparent dummy decal texture bound to units 2..5 and 8..15 by default (12 slots)
         let mut dummy_decal = 0u32;
         let zero_px = [0u8; 4];
         unsafe {
@@ -258,8 +267,8 @@ impl GpuEngine {
             (gl.TextureParameteri)(dummy_decal, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
             (gl.TextureParameteri)(dummy_decal, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
             (gl.TextureParameteri)(dummy_decal, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            for u in 2..=5 {
-                (gl.BindTextureUnit)(u, dummy_decal);
+            for slot in 0..12 {
+                (gl.BindTextureUnit)(Self::decal_unit(slot), dummy_decal);
             }
         }
 
@@ -275,7 +284,7 @@ impl GpuEngine {
         Ok(Self {
             egl,
             noise_tex,
-            decal_tex: [dummy_decal; 4],
+            decal_tex: [dummy_decal; 12],
             dummy_decal,
             coarse_tex: 0,
             coarse_dim: [0; 3],
@@ -305,6 +314,7 @@ impl GpuEngine {
             b_mat_n: GrowBuf::new(),
             b_mat_m: GrowBuf::new(),
             b_mat_e: GrowBuf::new(),
+            b_mat_emit: GrowBuf::new(),
             b_accum: GrowBuf::new(),
             b_rgba: GrowBuf::new(),
             b_extra: GrowBuf::new(),
@@ -313,50 +323,94 @@ impl GpuEngine {
         })
     }
 
-    /// Load an external PNG decal/heightmap into slot 0..3 (GL texture units 2..5).
+    #[inline]
+    fn decal_unit(slot: usize) -> u32 {
+        if slot < 4 { 2 + slot as u32 } else { 4 + slot as u32 }
+    }
+
+    /// Load an external PNG decal/heightmap into slot 0..11 (clamped).
     pub fn load_decal_png(&mut self, slot: usize, path: &Path) -> Result<()> {
-        if slot >= 4 {
-            anyhow::bail!("Decal slot {slot} out of range (0..3)");
+        self.load_decal_png_opts(slot, path, false)
+    }
+
+    /// Load an external PNG into slot 0..11 (GL units 2..5, 8..15), clamped or repeating.
+    pub fn load_decal_png_opts(&mut self, slot: usize, path: &Path, repeat: bool) -> Result<()> {
+        if slot >= 12 {
+            anyhow::bail!("Texture/decal slot {slot} out of range (0..11)");
         }
-        let file = std::fs::File::open(path)
-            .with_context(|| format!("Cannot open decal PNG {}", path.display()))?;
-        let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
-        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-        let mut reader = decoder.read_info()?;
-        let mut raw = vec![0u8; reader.output_buffer_size()];
-        let info = reader.next_frame(&mut raw)?;
-        let w = info.width as i32;
-        let h = info.height as i32;
-        let mut rgba = vec![255u8; (w as usize) * (h as usize) * 4];
-        match info.color_type {
-            png::ColorType::Rgba => {
-                let n = rgba.len();
-                rgba.copy_from_slice(&raw[..n]);
-            }
-            png::ColorType::Rgb => {
-                for (i, ch) in raw[..(w as usize * h as usize * 3)].chunks_exact(3).enumerate() {
-                    rgba[i * 4] = ch[0];
-                    rgba[i * 4 + 1] = ch[1];
-                    rgba[i * 4 + 2] = ch[2];
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("Cannot open image {}", path.display()))?;
+        let (w, h, rgba) = if bytes.starts_with(&[0xFF, 0xD8]) {
+            let mut dec = jpeg_decoder::Decoder::new(&bytes[..]);
+            let raw = dec.decode().with_context(|| format!("Failed to decode JPEG {}", path.display()))?;
+            let info = dec.info().ok_or_else(|| anyhow!("Missing JPEG info for {}", path.display()))?;
+            let (w, h) = (info.width as i32, info.height as i32);
+            let mut rgba = vec![255u8; (w as usize) * (h as usize) * 4];
+            match info.pixel_format {
+                jpeg_decoder::PixelFormat::RGB24 => {
+                    for (i, ch) in raw.chunks_exact(3).enumerate() {
+                        rgba[i * 4] = ch[0];
+                        rgba[i * 4 + 1] = ch[1];
+                        rgba[i * 4 + 2] = ch[2];
+                    }
                 }
-            }
-            png::ColorType::Grayscale => {
-                for (i, &g) in raw[..(w as usize * h as usize)].iter().enumerate() {
-                    rgba[i * 4] = g;
-                    rgba[i * 4 + 1] = g;
-                    rgba[i * 4 + 2] = g;
+                jpeg_decoder::PixelFormat::L8 => {
+                    for (i, &g) in raw.iter().enumerate() {
+                        rgba[i * 4] = g;
+                        rgba[i * 4 + 1] = g;
+                        rgba[i * 4 + 2] = g;
+                    }
                 }
-            }
-            png::ColorType::GrayscaleAlpha => {
-                for (i, ch) in raw[..(w as usize * h as usize * 2)].chunks_exact(2).enumerate() {
-                    rgba[i * 4] = ch[0];
-                    rgba[i * 4 + 1] = ch[0];
-                    rgba[i * 4 + 2] = ch[0];
-                    rgba[i * 4 + 3] = ch[1];
+                jpeg_decoder::PixelFormat::CMYK32 => {
+                    for (i, ch) in raw.chunks_exact(4).enumerate() {
+                        let k = ch[3] as u16;
+                        rgba[i * 4] = ((ch[0] as u16 * k) / 255) as u8;
+                        rgba[i * 4 + 1] = ((ch[1] as u16 * k) / 255) as u8;
+                        rgba[i * 4 + 2] = ((ch[2] as u16 * k) / 255) as u8;
+                    }
                 }
+                other => anyhow::bail!("Unsupported JPEG pixel format: {other:?}"),
             }
-            other => anyhow::bail!("Unsupported decal PNG color type: {other:?}"),
-        }
+            (w, h, rgba)
+        } else {
+            let mut decoder = png::Decoder::new(std::io::Cursor::new(&bytes));
+            decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+            let mut reader = decoder.read_info()?;
+            let mut raw = vec![0u8; reader.output_buffer_size()];
+            let info = reader.next_frame(&mut raw)?;
+            let (w, h) = (info.width as i32, info.height as i32);
+            let mut rgba = vec![255u8; (w as usize) * (h as usize) * 4];
+            match info.color_type {
+                png::ColorType::Rgba => {
+                    let n = rgba.len();
+                    rgba.copy_from_slice(&raw[..n]);
+                }
+                png::ColorType::Rgb => {
+                    for (i, ch) in raw[..(w as usize * h as usize * 3)].chunks_exact(3).enumerate() {
+                        rgba[i * 4] = ch[0];
+                        rgba[i * 4 + 1] = ch[1];
+                        rgba[i * 4 + 2] = ch[2];
+                    }
+                }
+                png::ColorType::Grayscale => {
+                    for (i, &g) in raw[..(w as usize * h as usize)].iter().enumerate() {
+                        rgba[i * 4] = g;
+                        rgba[i * 4 + 1] = g;
+                        rgba[i * 4 + 2] = g;
+                    }
+                }
+                png::ColorType::GrayscaleAlpha => {
+                    for (i, ch) in raw[..(w as usize * h as usize * 2)].chunks_exact(2).enumerate() {
+                        rgba[i * 4] = ch[0];
+                        rgba[i * 4 + 1] = ch[0];
+                        rgba[i * 4 + 2] = ch[0];
+                        rgba[i * 4 + 3] = ch[1];
+                    }
+                }
+                other => anyhow::bail!("Unsupported PNG color type: {other:?}"),
+            }
+            (w, h, rgba)
+        };
         let gl = &self.egl.gl;
         if self.decal_tex[slot] != 0 && self.decal_tex[slot] != self.dummy_decal {
             gl.delete_texture(self.decal_tex[slot]);
@@ -368,9 +422,10 @@ impl GpuEngine {
             (gl.TextureSubImage2D)(tex, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba.as_ptr() as *const _);
             (gl.TextureParameteri)(tex, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
             (gl.TextureParameteri)(tex, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            (gl.TextureParameteri)(tex, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            (gl.TextureParameteri)(tex, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            (gl.BindTextureUnit)(2 + slot as u32, tex);
+            let wrap = if repeat { GL_REPEAT } else { GL_CLAMP_TO_EDGE };
+            (gl.TextureParameteri)(tex, GL_TEXTURE_WRAP_S, wrap);
+            (gl.TextureParameteri)(tex, GL_TEXTURE_WRAP_T, wrap);
+            (gl.BindTextureUnit)(Self::decal_unit(slot), tex);
         }
         self.decal_tex[slot] = tex;
         Ok(())
@@ -573,13 +628,13 @@ impl GpuEngine {
             (dp, mp)
         };
 
-        // Ensure noise LUT (unit 7) and decals (units 2..5) are bound
+        // Ensure noise LUT (unit 7) and decals/textures (units 2..5, 8..15) are bound
         unsafe { (self.egl.gl.BindTextureUnit)(7, self.noise_tex) };
         let parent_dir = model_path.parent().unwrap_or_else(|| Path::new("."));
-        for (slot, rel) in parse_decal_directives(&model_src) {
+        for (slot, rel, repeat) in parse_decal_directives(&model_src) {
             let p = Path::new(&rel);
             let full = if p.is_absolute() { p.to_path_buf() } else { parent_dir.join(p) };
-            self.load_decal_png(slot, &full)?;
+            self.load_decal_png_opts(slot, &full, repeat)?;
         }
 
         let loaded = LoadedModel {
@@ -836,6 +891,8 @@ impl GpuEngine {
             ao: vec![1.0; n_all],
             sss: vec![0.0; n_all],
             emit: vec![0.0; n_all],
+            emit_rgb: vec![[0.0; 3]; n_all],
+            bump_h: vec![0.0; n_all],
             trans: vec![0.0; n_all],
             part: vec![0; n_all],
             coat: vec![0.0; n_all],
@@ -859,6 +916,7 @@ impl GpuEngine {
         let b_mat_n = self.b_mat_n.ensure(gl, cmax * 16);
         let b_mat_m = self.b_mat_m.ensure(gl, cmax * 16);
         let b_mat_e = self.b_mat_e.ensure(gl, cmax * 16);
+        let b_mat_emit = self.b_mat_emit.ensure(gl, cmax * 16);
 
         let mut in4 = vec![[0.0f32; 4]; cmax];
         let mut rp = vec![[0.0f32; 4]; cmax];
@@ -867,6 +925,7 @@ impl GpuEngine {
         let mut rn = vec![[0.0f32; 4]; cmax];
         let mut rm = vec![[0.0f32; 4]; cmax];
         let mut re = vec![[0.0f32; 4]; cmax];
+        let mut rem = vec![[0.0f32; 4]; cmax];
 
         for s in (0..n_all).step_by(chunk) {
             let c = chunk.min(n_all - s);
@@ -884,6 +943,7 @@ impl GpuEngine {
                 (gl.BindBufferBase)(GL_SHADER_STORAGE_BUFFER, 5, b_mat_n);
                 (gl.BindBufferBase)(GL_SHADER_STORAGE_BUFFER, 6, b_mat_m);
                 (gl.BindBufferBase)(GL_SHADER_STORAGE_BUFFER, 9, b_mat_e);
+                (gl.BindBufferBase)(GL_SHADER_STORAGE_BUFFER, 12, b_mat_emit);
                 (gl.BindTextureUnit)(7, self.noise_tex);
             }
 
@@ -939,6 +999,7 @@ impl GpuEngine {
             gl.read_buffer(b_mat_n, &mut rn[..c]);
             gl.read_buffer(b_mat_m, &mut rm[..c]);
             gl.read_buffer(b_mat_e, &mut re[..c]);
+            gl.read_buffer(b_mat_emit, &mut rem[..c]);
 
             for i in 0..c {
                 res.pos[s + i] = [rp[i][0], rp[i][1], rp[i][2]];
@@ -950,6 +1011,8 @@ impl GpuEngine {
                 res.metal[s + i] = rc[i][3];
                 res.sss[s + i] = rm[i][0];
                 res.emit[s + i] = rm[i][1];
+                res.emit_rgb[s + i] = [rem[i][0], rem[i][1], rem[i][2]];
+                res.bump_h[s + i] = rem[i][3];
                 res.trans[s + i] = rm[i][2];
                 res.part[s + i] = rm[i][3].round() as i32;
                 res.coat[s + i] = re[i][0];
@@ -986,6 +1049,7 @@ impl GpuEngine {
         let b_mat_n = self.b_mat_n.ensure(gl, npix * 16);
         let b_mat_m = self.b_mat_m.ensure(gl, npix * 16);
         let b_mat_e = self.b_mat_e.ensure(gl, npix * 16);
+        let b_mat_emit = self.b_mat_emit.ensure(gl, npix * 16);
         let b_glass = self.b_glass.ensure(gl, (npix + 4) * 4);
         let b_rgba = self.b_rgba.ensure(gl, npix * 4);
         let b_stats = self.b_stats.ensure(gl, 16);
@@ -1030,6 +1094,10 @@ impl GpuEngine {
             self.coarse_inv_span.z,
         );
         gl.set_f(dp, "uCoarseSafe", self.coarse_safe);
+        gl.set_i(dp, "uLightMode", v.light_mode);
+        let sun = v.sun_dir.normalize_or_zero();
+        gl.set_3f(dp, "uSunDir", sun.x, sun.y, sun.z);
+        gl.set_f(dp, "uGroundY", v.ground_y);
 
         // Static per-view uniforms on studio_prog
         gl.set_3f(sp, "uCam", v.cam.x, v.cam.y, v.cam.z);
@@ -1040,6 +1108,9 @@ impl GpuEngine {
         gl.set_f(sp, "uExposure", v.exposure);
         gl.set_f(sp, "uScale", model.scale);
         gl.set_2i(sp, "uRes", w as i32, h as i32);
+        gl.set_i(sp, "uLightMode", v.light_mode);
+        gl.set_3f(sp, "uSunDir", sun.x, sun.y, sun.z);
+        gl.set_3f(sp, "uGroundColor", v.ground_color[0], v.ground_color[1], v.ground_color[2]);
 
         for f in 0..samples {
             let (jx, jy) = if samples == 1 {
@@ -1098,6 +1169,7 @@ impl GpuEngine {
                         (gl.BindBufferBase)(GL_SHADER_STORAGE_BUFFER, 6, b_mat_m);
                         (gl.BindBufferBase)(GL_SHADER_STORAGE_BUFFER, 8, b_glass);
                         (gl.BindBufferBase)(GL_SHADER_STORAGE_BUFFER, 9, b_mat_e);
+                        (gl.BindBufferBase)(GL_SHADER_STORAGE_BUFFER, 12, b_mat_emit);
                     }
                     gl.set_i(mp, "uZero", 0);
                     gl.set_i(mp, "uCount", npix as i32);
@@ -1125,6 +1197,7 @@ impl GpuEngine {
                 (gl.BindBufferBase)(GL_SHADER_STORAGE_BUFFER, 6, b_mat_n);
                 (gl.BindBufferBase)(GL_SHADER_STORAGE_BUFFER, 7, b_mat_m);
                 (gl.BindBufferBase)(GL_SHADER_STORAGE_BUFFER, 9, b_mat_e);
+                (gl.BindBufferBase)(GL_SHADER_STORAGE_BUFFER, 12, b_mat_emit);
             }
             gl.set_2f(sp, "uJitter", jx, jy);
             gl.set_i(sp, "uFrame", f as i32);
@@ -1207,6 +1280,7 @@ impl GpuEngine {
                         (gl.BindBufferBase)(GL_SHADER_STORAGE_BUFFER, 6, b_mat_m);
                         (gl.BindBufferBase)(GL_SHADER_STORAGE_BUFFER, 8, b_glass);
                         (gl.BindBufferBase)(GL_SHADER_STORAGE_BUFFER, 9, b_mat_e);
+                        (gl.BindBufferBase)(GL_SHADER_STORAGE_BUFFER, 12, b_mat_emit);
                     }
                     gl.set_i(mp, "uCount", ng as i32);
                     gl.set_i(mp, "uDoFinish", 1);
@@ -1228,6 +1302,8 @@ impl GpuEngine {
                         (gl.BindBufferBase)(GL_SHADER_STORAGE_BUFFER, 5, b_mat_c);
                         (gl.BindBufferBase)(GL_SHADER_STORAGE_BUFFER, 6, b_mat_n);
                         (gl.BindBufferBase)(GL_SHADER_STORAGE_BUFFER, 7, b_mat_m);
+                        (gl.BindBufferBase)(GL_SHADER_STORAGE_BUFFER, 9, b_mat_e);
+                        (gl.BindBufferBase)(GL_SHADER_STORAGE_BUFFER, 12, b_mat_emit);
                     }
                     gl.set_i(sp, "uGlassPass", 1);
                     unsafe {
@@ -1250,6 +1326,7 @@ impl GpuEngine {
         gl.set_f(rp, "uInvSamples", 1.0 / (samples as f32));
         gl.set_f(rp, "uExposure", v.exposure);
         gl.set_i(rp, "uViewMode", v.mode);
+        gl.set_i(rp, "uTonemap", v.tonemap);
         unsafe {
             (gl.DispatchCompute)(gx, gy, 1);
             (gl.MemoryBarrier)(GL_BUFFER_UPDATE_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
@@ -1333,6 +1410,7 @@ impl GpuEngine {
         let mut part = 0i32;
         if mp != 0 {
             let b_mat_e = self.b_mat_e.ensure(gl, 64);
+            let b_mat_emit = self.b_mat_emit.ensure(gl, 64);
             unsafe {
                 (gl.UseProgram)(mp);
                 (gl.BindBufferBase)(GL_SHADER_STORAGE_BUFFER, 1, b_hit);
@@ -1342,6 +1420,7 @@ impl GpuEngine {
                 (gl.BindBufferBase)(GL_SHADER_STORAGE_BUFFER, 5, b_mat_n);
                 (gl.BindBufferBase)(GL_SHADER_STORAGE_BUFFER, 6, b_mat_m);
                 (gl.BindBufferBase)(GL_SHADER_STORAGE_BUFFER, 9, b_mat_e);
+                (gl.BindBufferBase)(GL_SHADER_STORAGE_BUFFER, 12, b_mat_emit);
             }
             gl.set_i(mp, "uZero", 0);
             gl.set_i(mp, "uCount", 1);

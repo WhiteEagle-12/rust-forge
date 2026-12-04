@@ -72,17 +72,11 @@ Blender has no such step: its preview and its delivered model are the same mesh.
 
 **Fix:** Keep sharp features in the mesh extraction step for each part. Find the specks: check for bake rays that start inside thin parts. Add a test that compares the preview with a render of the exported model, so a mismatch fails.
 
-### 2. Fine detail changes shading only, not the outline
+### 2. Fine detail changes shading only, not the outline (export displacement added)
 
-`bump()` changes the normals and the normal map. It does not move the surface. Bark, brick, stone chips and fur clumps look flat at the outline.
+`bump()` changes the normals and the normal map. By default it does not move the surface.
 
-Blender can use a Displace modifier or true displacement.
-
-The only workaround in Forge is to put the noise in `map()`. That is slow, and the distance can become wrong, which can cause holes.
-
-Label: measured (in the shader code).
-
-**Fix:** Add an export option that moves the mesh vertices by `bump()` before decimation. Optionally, export a displacement map too.
+**Added (`--displace`):** `forge game model.glsl --displace 1.0` evaluates `bump()` on the GPU and displaces the dense dual-contouring vertices along their surface normals (clamped safely to prevent self-intersection) before QEM decimation, giving true silhouette relief on stone blocks, shingles, rock and bark.
 
 ### 3. Thin sheets, cards and strands
 
@@ -165,29 +159,13 @@ Label: measured.
 
 ## Gaps in texturing
 
-### 9. One automatic UV atlas for the whole model
+### 9. One automatic UV atlas for the whole model (per-part atlases added)
 
-`forge game` unwraps the whole model into one atlas with xatlas. Texel density therefore drops as the model grows:
+`forge game` previously packed every part into one shared UV atlas, so texel density dropped sharply on large buildings (~58 mm/texel on a 45 m cathedral at 2048).
 
-| Model | Maps | Texel size | Label |
-|---|---|---|---|
-| 0.4 m ray gun | 2048 | 0.55 mm | Measured |
-| 2 m character | 4096 | about 1.4 mm | Expected |
-| 10 m building | 4096 | about 7 mm | Expected |
+**Added (`--atlas auto|single|part`):** `auto` (default) keeps a single shared atlas for small props and automatically switches to **per-part UV atlases** (one atlas up to `--tex` and one named glTF material per `@part`, with emission/transmission/coat maps only on parts that use them) whenever a single atlas would exceed 4 mm/texel.
 
-At about 7 mm per texel, the building is blurry in close-up.
-
-Forge also has none of these:
-
-- Control over where UV seams go.
-- A second UV set.
-- Tiling materials.
-- Trim sheets.
-- UDIMs.
-
-Blender textures large surfaces with tiling materials, so the detail does not depend on the model's size.
-
-**Fix:** Bake one atlas per part, or support UDIMs. Bake procedural materials into tileable maps and use them with UV scale. Add a second UV set for lightmaps.
+Remaining UV gaps: manual seam placement, a second UV set for lightmaps, trim sheets and UDIMs.
 
 ### 10. Procedural detail is fixed at the bake size
 
@@ -201,15 +179,11 @@ Label: expected. Gap 1 shows that a similar mismatch happens.
 
 **Fix:** Same as gap 9. Also add an option for the preview to show the exported texel density.
 
-### 11. Image textures and texture libraries
+### 11. Image textures and texture libraries (12 repeating slots & PBR sets added)
 
-Forge has 4 PNG slots for decals, triplanar projection and heightmaps. It cannot use a full PBR texture set (color, roughness, normal, height) from a library such as Poly Haven, and it has no texture painting.
+Forge now supports **12 PNG image slots (`0..11`)** via `// @tex N path` (`GL_REPEAT` seamless tiling) and `// @decal N path` (clamped stickers), with upright triplanar/box sampling (`sampleTexTriplanar`, `sampleTexBox`), 1-line PBR texture sets (`applyPbrTriplanar`), and triplanar luminance bump (`bumpTexTriplanar`).
 
-Blender takes any number of images, painting and vertex colors.
-
-Label: measured (4 slots in the code; no vertex color export).
-
-**Fix:** Add more slots, using texture arrays. Add a helper that loads a texture set as one material. Add vertex color export.
+Remaining gap: interactive 3D texture painting and vertex color export.
 
 ### 12. Material model
 
@@ -233,15 +207,9 @@ Label: measured (in the code).
 
 **Fix:** Add subsurface radius and color to the material and to the glTF export (`KHR_materials_volume`, `KHR_materials_diffuse_transmission`). Add a layered material helper.
 
-### 13a. Glass in game engines
+### 13a. Glass in game engines (fixed via `--alpha-glass`)
 
-Forge writes glass with `KHR_materials_transmission`. Many game renderers do not read that extension, and they only make a material see-through when it has `alphaMode: BLEND`. Glass then draws opaque. That happened in the game below.
-
-Blender's glTF exporter has the same limit, but in Blender the user picks the blend mode for each material.
-
-Label: seen once, in the game.
-
-**Fix:** Add an export option that writes glass as alpha-blended base color, as a fallback.
+Forge writes glass with `KHR_materials_transmission` by default. For game engines that ignore that extension, pass `--alpha-glass` to export glass with `alphaMode: BLEND` and an RGBA base color map derived from transmission.
 
 ## Field report: game assets
 
@@ -317,11 +285,11 @@ Every model compiles into one shader. Cost grows with the model's complexity:
 These are the steps to reach "Blender or better" for agents making static models and textures:
 
 1. Export correctness: ~~fix the tube distance and make `forge check` test the real mesh (gap 0)~~ done. Then close-up export quality (gap 1), with an automatic test that compares the preview and the export. ~~Make the triangle budget a hard limit~~ done: the shape sets the count.
-2. Texel density: per-part atlases or UDIMs, and tiling materials (gaps 9 and 10).
-3. Displacement into the geometry (gap 2).
+2. ~~Texel density: per-part atlases (gap 9)~~ done (`--atlas auto|part`). Remaining: tiling UV materials / lightmap UV2.
+3. ~~Displacement into the geometry (gap 2)~~ done (`--displace`).
 4. Thin parts and cards (gap 3).
 5. Mesh import (gap 4).
-6. Image texture sets and vertex colors (gap 11).
+6. ~~Image texture sets (gap 11)~~ done (12 `@tex`/`@decal` slots + `applyPbrTriplanar`). Remaining: vertex color export.
 7. Low-poly mode, instancing, fonts and profile sizes (gaps 5 to 8).
 8. Platforms: a wgpu port and a real Windows test (gap 14).
 9. A second test with more runs and different judges, on organic and architectural subjects, before any claim that Forge is "better than Blender".

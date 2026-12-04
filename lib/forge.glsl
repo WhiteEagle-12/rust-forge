@@ -6,11 +6,11 @@
 // color is LINEAR rgb. part is a categorical index: each part becomes one named mesh object.
 // coat and coatRough: clear lacquer layer (wet eyes, enamel, car paint). sheen: soft rim on cloth and fur.
 // aniso: stretched highlight along the brush direction (brushed metal), 0 to 1.
-struct Material { vec3 color; float rough; float metal; float sss; float emit; float trans; float part; float coat; float coatRough; float sheen; float aniso; };
+struct Material { vec3 color; float rough; float metal; float sss; float emit; float trans; float part; float coat; float coatRough; float sheen; float aniso; vec3 emitColor; };
 struct Field { float d; Material m; };
 struct Surf { vec3 n; float edge; float crease; float occ; };  // convex edge, concave crease, occlusion: all 0..1
 
-Material mat(vec3 srgb, float rough, float metal) { return Material(linearRGB(srgb), rough, metal, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0); }
+Material mat(vec3 srgb, float rough, float metal) { return Material(linearRGB(srgb), rough, metal, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, vec3(0.0)); }
 Material withPart(Material m, float part) { m.part = part; return m; }
 // Clear lacquer layer: coat 0 to 1, coatRough is the roughness of the lacquer itself.
 Material withCoat(Material m, float coat, float coatRough) { m.coat = coat; m.coatRough = coatRough; return m; }
@@ -18,10 +18,18 @@ Material withCoat(Material m, float coat, float coatRough) { m.coat = coat; m.co
 Material withSheen(Material m, float sheen) { m.sheen = sheen; return m; }
 // Anisotropic (brushed) highlight: 0 to 1.
 Material withAniso(Material m, float aniso) { m.aniso = aniso; return m; }
+// Independent emission colour (sRGB) and strength, separate from diffuse base color so glow does not wash out in daylight.
+Material withEmit(Material m, vec3 srgb, float strength) { m.emitColor = linearRGB(srgb); m.emit = strength; return m; }
+// Linear HDR emission radiance for a material. Falls back to m.color * m.emit when emitColor is unset.
+vec3 materialEmit(Material m) {
+    if (m.emit <= 0.0) return vec3(0.0);
+    return (dot(m.emitColor, m.emitColor) > 1e-8) ? (m.emitColor * m.emit) : (m.color * m.emit);
+}
 Material mixMat(Material a, Material b, float t) {
     return Material(mix(a.color, b.color, t), mix(a.rough, b.rough, t), mix(a.metal, b.metal, t),
         mix(a.sss, b.sss, t), mix(a.emit, b.emit, t), mix(a.trans, b.trans, t), t < 0.5 ? a.part : b.part,
-        mix(a.coat, b.coat, t), mix(a.coatRough, b.coatRough, t), mix(a.sheen, b.sheen, t), mix(a.aniso, b.aniso, t));
+        mix(a.coat, b.coat, t), mix(a.coatRough, b.coatRough, t), mix(a.sheen, b.sheen, t), mix(a.aniso, b.aniso, t),
+        mix(a.emitColor, b.emitColor, t));
 }
 // Presets. Change any field after the call: Material m = mSteel(); m.rough = 0.2;
 Material mSteel()        { return mat(vec3(0.62, 0.63, 0.65), 0.35, 1.0); }
@@ -45,7 +53,7 @@ Material mCeramic(vec3 srgb) { return withCoat(mat(srgb, 0.10, 0.0), 0.8, 0.05);
 Material mBone()         { Material m = mat(vec3(0.89, 0.85, 0.74), 0.50, 0.0); m.sss = 0.3; return m; }
 Material mSkin(vec3 srgb){ Material m = mat(srgb, 0.55, 0.0); m.sss = 0.4; return m; }
 Material mGlass(vec3 srgb)   { Material m = mat(srgb, 0.02, 0.0); m.trans = 1.0; return m; }
-Material mGlow(vec3 srgb, float strength) { Material m = mat(srgb, 0.4, 0.0); m.emit = strength; return m; }
+Material mGlow(vec3 srgb, float strength) { vec3 lin = linearRGB(srgb); Material m = mat(srgb, 0.45, 0.0); m.color = lin * 0.04; m.emitColor = lin; m.emit = strength; return m; }
 // Weathered stone, matte.
 Material mStone(vec3 srgb)   { return mat(srgb, 0.86, 0.0); }
 // Velvety moss as a solid material. For moss that grows on another surface, use moss() in finish().
@@ -230,6 +238,76 @@ float sdGear2(vec2 p, float r, float n, float depth) {
     float tooth = smoothstep(0.62, 0.38, t);                           // flank
     float rr = r - 0.5 * depth + depth * tooth;
     return (l - rr) * 0.55;
+}
+// Pointed (equilateral Gothic) arch in 2D: half width halfW, bottom yBot, springing ySpring.
+float sdPointedArch2(vec2 uv, float halfW, float yBot, float ySpring) {
+    float box = sdBox2(uv - vec2(0.0, 0.5 * (yBot + ySpring)), vec2(halfW, 0.5 * (ySpring - yBot)));
+    float c = max(length(uv - vec2(-halfW, ySpring)) - 2.0 * halfW, length(uv - vec2(halfW, ySpring)) - 2.0 * halfW);
+    return min(box, max(c, ySpring - uv.y));
+}
+// 2D Voronoi cellular pattern: returns (distance to nearest cell edge, cell hash 0..1, distance to cell center).
+vec3 voronoi2(vec2 x) {
+    vec2 n = floor(x), f = fract(x), mg = vec2(0.0), mr = vec2(0.0);
+    float md = 8.0;
+    for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
+        vec2 g = vec2(float(i), float(j));
+        vec2 h = fract(sin(vec2(dot(n + g, vec2(127.1, 311.7)), dot(n + g, vec2(269.5, 183.3)))) * 43758.5453);
+        vec2 r = g + 0.15 + 0.7 * h - f;
+        float d = dot(r, r);
+        if (d < md) { md = d; mr = r; mg = g; }
+    }
+    float ed = 8.0;
+    for (int j = -2; j <= 2; j++) for (int i = -2; i <= 2; i++) {
+        vec2 g = mg + vec2(float(i), float(j));
+        vec2 h = fract(sin(vec2(dot(n + g, vec2(127.1, 311.7)), dot(n + g, vec2(269.5, 183.3)))) * 43758.5453);
+        vec2 r = g + 0.15 + 0.7 * h - f;
+        if (dot(mr - r, mr - r) > 1e-5) ed = min(ed, dot(0.5 * (mr + r), normalize(r - mr)));
+    }
+    vec2 ch = fract(sin(vec2(dot(n + mg, vec2(127.1, 311.7)), dot(n + mg, vec2(269.5, 183.3)))) * 43758.5453);
+    return vec3(ed, ch.x, sqrt(md));
+}
+// Pitched gable roof slab along Z: half width halfW (X), half length halfL (Z), peak height above y=0, slab thickness thick.
+float sdGableRoof(vec3 p, float halfW, float halfL, float height, float thick) {
+    vec2 n = normalize(vec2(height, halfW));
+    float dTop = dot(vec2(abs(p.x), p.y) - vec2(0.0, height), n);
+    float slab = max(dTop, -(dTop + thick));
+    return max(slab, max(abs(p.x) - halfW, abs(p.z) - halfL));
+}
+// Polygonal spire with optional concave bell-cast flare (flare = 0..0.35). Base at y = 0, apex at y = height.
+float sdSpire(vec3 p, float baseApothem, float height, float sides, float flare) {
+    float t = clamp(p.y / max(height, 1e-4), 0.0, 1.0);
+    float a = baseApothem * (1.0 - t) * (1.0 + flare * (1.0 - t) * (1.0 - t));
+    float d2 = sdNgon2(p.xz, max(a, 1e-4), sides);
+    float slope = height / sqrt(height * height + baseApothem * baseApothem * (1.0 + flare) * (1.0 + flare));
+    return max(d2 * slope, max(-p.y, p.y - height));
+}
+// Stylized ashlar stone masonry pattern in 2D (metres). Returns (distToMortar, blockHash 0..1, localV 0..1, localU 0..1).
+vec4 ashlarPattern(vec2 uv, float courseH, float blockL) {
+    float row = floor(uv.y / courseH);
+    float hr = fract(sin(row * 17.31 + 1.7) * 43758.5453);
+    float uu = uv.x / blockL + 0.5 * mod(row, 2.0) + 0.35 * hr;
+    float cell = floor(uu), fu = fract(uu), fv = fract(uv.y / courseH);
+    bool mergeL = fract(sin((cell - 1.0) * 5.31 + row * 13.1) * 43758.5453) > 0.72;
+    bool mergeR = fract(sin(cell * 5.31 + row * 13.1) * 43758.5453) > 0.72;
+    float dl = mergeL ? (fu + 1.0) * blockL : fu * blockL;
+    float dr = mergeR ? (2.0 - fu) * blockL : (1.0 - fu) * blockL;
+    float id = mergeL ? cell - 1.0 : cell;
+    float dj = min(min(dl, dr), min(fv, 1.0 - fv) * courseH);
+    float h = fract(sin(id * 7.13 + row * 31.7) * 43758.5453);
+    return vec4(dj, h, fv, fu);
+}
+// Overlapping roof shingle pattern in 2D (metres). scalloped in 0..1 rounds the bottom edge (fish-scale).
+// Returns (distToEdge, tileHash 0..1, rowFrac 0..1 where 0 = bottom lip).
+vec3 shinglePattern(vec2 uv, float rowH, float tileW, float scalloped) {
+    float row = floor(uv.y / rowH);
+    float fv = fract(uv.y / rowH);
+    float uu = uv.x / tileW + 0.5 * mod(row, 2.0);
+    float cell = floor(uu), fu = fract(uu);
+    float curve = scalloped * 0.25 * (1.0 - 4.0 * (fu - 0.5) * (fu - 0.5));
+    float dBot = (fv - curve) * rowH;
+    float dSide = min(fu, 1.0 - fu) * tileW;
+    float h = fract(sin(cell * 11.7 + row * 29.3) * 43758.5453);
+    return vec3(min(dBot, dSide), h, fv);
 }
 // Revolve a 2D shape around Y: evaluate the 2D shape at lathe(p). x = radius, y = height.
 vec2 lathe(vec3 p) { return vec2(length(p.xz), p.y); }
@@ -693,24 +771,44 @@ float sdSweepCap(float profile2d, SweepFrame sf, float halfCap) {
     return min(max(w.x, w.y), 0.0) + length(max(w, vec2(0)));
 }
 
-// ---------------------------------------------------------------- image decals and heightmaps (dev tree GPU only)
-// Four image slots, filled from --decal or // @decal. Without them every sample is vec4(0) (no change).
+// ---------------------------------------------------------------- image textures, decals and heightmaps (GPU)
+// Twelve image slots (0..11), filled from // @tex (seamless repeating), // @decal (clamped sticker), or --decal.
 #ifdef FORGE_V2_GPU
-layout(binding = 2) uniform sampler2D uDecalTex0;
-layout(binding = 3) uniform sampler2D uDecalTex1;
-layout(binding = 4) uniform sampler2D uDecalTex2;
-layout(binding = 5) uniform sampler2D uDecalTex3;
+layout(binding = 2)  uniform sampler2D uDecalTex0;
+layout(binding = 3)  uniform sampler2D uDecalTex1;
+layout(binding = 4)  uniform sampler2D uDecalTex2;
+layout(binding = 5)  uniform sampler2D uDecalTex3;
+layout(binding = 8)  uniform sampler2D uDecalTex4;
+layout(binding = 9)  uniform sampler2D uDecalTex5;
+layout(binding = 10) uniform sampler2D uDecalTex6;
+layout(binding = 11) uniform sampler2D uDecalTex7;
+layout(binding = 12) uniform sampler2D uDecalTex8;
+layout(binding = 13) uniform sampler2D uDecalTex9;
+layout(binding = 14) uniform sampler2D uDecalTex10;
+layout(binding = 15) uniform sampler2D uDecalTex11;
 #endif
-// RGBA of image slot 0..3 at uv (0..1, v up). Returns vec4(0) outside the image.
-vec4 sampleDecal(int slot, vec2 uv) {
-    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return vec4(0.0);
+// Sample image slot 0..11 directly (wraps seamlessly when loaded with // @tex).
+vec4 sampleTex(int slot, vec2 uv) {
 #ifdef FORGE_V2_GPU
-    if (slot == 0) return textureLod(uDecalTex0, uv, 0.0);
-    if (slot == 1) return textureLod(uDecalTex1, uv, 0.0);
-    if (slot == 2) return textureLod(uDecalTex2, uv, 0.0);
-    if (slot == 3) return textureLod(uDecalTex3, uv, 0.0);
+    if (slot == 0)  return textureLod(uDecalTex0,  uv, 0.0);
+    if (slot == 1)  return textureLod(uDecalTex1,  uv, 0.0);
+    if (slot == 2)  return textureLod(uDecalTex2,  uv, 0.0);
+    if (slot == 3)  return textureLod(uDecalTex3,  uv, 0.0);
+    if (slot == 4)  return textureLod(uDecalTex4,  uv, 0.0);
+    if (slot == 5)  return textureLod(uDecalTex5,  uv, 0.0);
+    if (slot == 6)  return textureLod(uDecalTex6,  uv, 0.0);
+    if (slot == 7)  return textureLod(uDecalTex7,  uv, 0.0);
+    if (slot == 8)  return textureLod(uDecalTex8,  uv, 0.0);
+    if (slot == 9)  return textureLod(uDecalTex9,  uv, 0.0);
+    if (slot == 10) return textureLod(uDecalTex10, uv, 0.0);
+    if (slot == 11) return textureLod(uDecalTex11, uv, 0.0);
 #endif
     return vec4(0.0);
+}
+// RGBA of image slot 0..11 at uv (0..1). Returns vec4(0) outside the image (for planar stickers).
+vec4 sampleDecal(int slot, vec2 uv) {
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return vec4(0.0);
+    return sampleTex(slot, uv);
 }
 // Project an image straight onto the model, like a sticker seen from the front. origin is the image centre;
 // right and up are its directions; size is its width and height in metres. It goes through the model, so mask it by part.
@@ -718,19 +816,60 @@ vec4 sampleDecalPlanar(int slot, vec3 p, vec3 origin, vec3 right, vec3 up, vec2 
     vec3 q = p - origin;
     return sampleDecal(slot, vec2(dot(q, safeNormalize(right)), dot(q, safeNormalize(up))) / size + 0.5);
 }
+// Seamless triplanar projection for a repeating texture (// @tex N path). scale = repeats per metre.
+// Keeps PNG top oriented toward +Y on vertical walls.
+vec4 sampleTexTriplanar(int slot, vec3 p, vec3 n, float scale) {
+    vec3 w = pow(abs(n), vec3(4.0)); w /= max(w.x + w.y + w.z, 1e-6);
+    return w.x * sampleTex(slot, vec2(p.z, -p.y) * scale)
+         + w.y * sampleTex(slot, vec2(p.x,  p.z) * scale)
+         + w.z * sampleTex(slot, vec2(p.x, -p.y) * scale);
+}
+// Sharp box-projected repeating texture (no blurry triplanar blend on corners). scale = repeats per metre.
+vec4 sampleTexBox(int slot, vec3 p, vec3 n, float scale) {
+    vec3 an = abs(n);
+    if (an.y >= an.x && an.y >= an.z) return sampleTex(slot, vec2(p.x, p.z) * scale);
+    if (an.x >= an.z) return sampleTex(slot, vec2(p.z, -p.y) * scale);
+    return sampleTex(slot, vec2(p.x, -p.y) * scale);
+}
+// Apply a full PBR image texture set via triplanar projection. Pass -1 to skip roughSlot or metalSlot.
+void applyPbrTriplanar(inout Material m, vec3 p, vec3 n, float scale, int albedoSlot, int roughSlot, int metalSlot) {
+    if (albedoSlot >= 0) {
+        vec4 a = sampleTexTriplanar(albedoSlot, p, n, scale);
+        m.color = mix(m.color, linearRGB(a.rgb), a.a);
+    }
+    if (roughSlot >= 0) {
+        vec4 r = sampleTexTriplanar(roughSlot, p, n, scale);
+        m.rough = mix(m.rough, r.r, r.a);
+    }
+    if (metalSlot >= 0) {
+        vec4 mt = sampleTexTriplanar(metalSlot, p, n, scale);
+        m.metal = mix(m.metal, mt.r, mt.a);
+    }
+}
 // Tile an image over the model from three sides and blend by the normal n. scale = repeats per metre.
 vec4 sampleDecalTriplanar(int slot, vec3 p, vec3 n, float scale) {
-    vec3 w = pow(abs(n), vec3(4.0)); w /= max(w.x + w.y + w.z, 1e-6);
-    return w.x * sampleDecal(slot, fract(p.zy * scale)) + w.y * sampleDecal(slot, fract(p.xz * scale))
-         + w.z * sampleDecal(slot, fract(p.xy * scale));
+    return sampleTexTriplanar(slot, p, n, scale);
 }
-// Paint a decal sample over m by its alpha. roughOverride < 0 keeps the roughness under the decal.
+// Paint a decal or texture sample over m by its alpha (converting sRGB to linear). roughOverride < 0 keeps roughness.
 void applyDecal(inout Material m, vec4 rgba, float roughOverride) {
     m.color = mix(m.color, linearRGB(rgba.rgb), rgba.a);
     if (roughOverride >= 0.0) m.rough = mix(m.rough, roughOverride, rgba.a);
 }
+void applyTex(inout Material m, vec4 rgba, float roughOverride) {
+    applyDecal(m, rgba, roughOverride);
+}
 // Relief from the red channel of an image slot, in metres (use inside bump()). 0 outside the image.
 float bumpHeightmap(int slot, vec2 uv, float heightMeters) { return heightMeters * sampleDecal(slot, uv).r; }
+// Set by the engine to the geometric surface normal right before calling bump().
+vec3 gBumpN = vec3(0.0, 1.0, 0.0);
+// Triplanar luminance relief from a repeating texture slot (// @tex N path), in metres (use inside bump()).
+float bumpTexTriplanar(int slot, vec3 p, vec3 n, float scale, float heightMeters) {
+    vec4 c = sampleTexTriplanar(slot, p, n, scale);
+    return heightMeters * dot(c.rgb, vec3(0.299, 0.587, 0.114)) * c.a;
+}
+float bumpTexTriplanar(int slot, vec3 p, float scale, float heightMeters) {
+    return bumpTexTriplanar(slot, p, gBumpN, scale, heightMeters);
+}
 
 // ---------------------------------------------------------------- scattered instances (dev tree GPU only)
 // Instances come from // @scatter. Grid layout (the host must match it):

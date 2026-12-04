@@ -239,6 +239,12 @@ pub(crate) fn score_renderer(name: &str) -> i32 {
     let mut s = 0;
     if u.contains("NVIDIA") {
         s += 1000;
+    } else if u.contains("RADEON RX") || u.contains("NAVI") || u.contains("RADEON PRO") {
+        s += 600;
+    } else if u.contains("ARC ") {
+        s += 500;
+    } else if u.contains("AMD") || u.contains("RADEON") || u.contains("INTEL") {
+        s += 100;
     }
     if u.contains("5090") { s += 500; }
     else if u.contains("5080") { s += 450; }
@@ -250,7 +256,12 @@ pub(crate) fn score_renderer(name: &str) -> i32 {
     else if u.contains("3080") { s += 240; }
     else if u.contains("3070") { s += 200; }
     else if u.contains("3060") { s += 160; }
-    if u.contains("TI") || u.contains("SUPER") { s += 15; }
+    else if u.contains("7900") || u.contains("9070") { s += 320; }
+    else if u.contains("7800") || u.contains("6900") { s += 260; }
+    else if u.contains("7700") || u.contains("6800") { s += 220; }
+    else if u.contains("6700") || u.contains("7600") { s += 180; }
+    else if u.contains("6600") { s += 150; }
+    if u.contains("TI") || u.contains("SUPER") || u.contains("XT") { s += 15; }
     if u.contains("LLVM") || u.contains("SOFTWARE") { s -= 1000; }
     s
 }

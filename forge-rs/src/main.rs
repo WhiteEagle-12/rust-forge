@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use forge::daemon::{execute_request, send_to_daemon, serve_daemon, Quality, Request};
+use forge::daemon::{execute_request, send_to_daemon, serve_daemon, AtlasMode, Quality, Request};
 use forge::gpu::GpuEngine;
 use std::path::{Path, PathBuf};
 use std::process;
@@ -47,8 +47,9 @@ enum Cmd {
     /// Render one image
     View {
         model: PathBuf,
-        #[arg(short, long, default_value = "view.png")]
-        out: String,
+        /// Output PNG path (writes directly to this path if provided, else rounds/NNN/view.png)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
         #[arg(long, default_value_t = 35.0, allow_hyphen_values = true)]
         az: f32,
         #[arg(long, default_value_t = 18.0, allow_hyphen_values = true)]
@@ -59,12 +60,39 @@ enum Cmd {
         mode: String,
         #[arg(long, default_value_t = 1000)]
         size: u32,
+        /// Non-square resolution WxH (e.g. 1024x768), overrides --size
+        #[arg(long)]
+        res: Option<String>,
+        /// Vertical field of view in degrees (default 30)
+        #[arg(long, default_value_t = 30.0)]
+        fov: f32,
+        /// 35mm-sensor focal length in mm (e.g. 50), overrides --fov with exact Blender sensor fit
+        #[arg(long)]
+        lens: Option<f32>,
+        /// Framing sphere distance multiplier (default 1.12; 0.80 matches tight rig framing)
+        #[arg(long, default_value_t = 1.12)]
+        margin: f32,
         #[arg(long, default_value_t = 6)]
         samples: u32,
         #[arg(long, default_value = "z")]
         axis: String,
         #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
         offset: f32,
+        /// Lighting preset: studio (default 5-softbox) or outdoor (warm sun + blue sky + ground)
+        #[arg(long, default_value = "studio")]
+        light: String,
+        /// Outdoor sun direction AZ,EL in degrees (default 75,40)
+        #[arg(long, allow_hyphen_values = true)]
+        sun: Option<String>,
+        /// Outdoor linear ground albedo R,G,B (default 0.07,0.075,0.065)
+        #[arg(long)]
+        ground_color: Option<String>,
+        /// Tone map: standard, filmic, or agx (default: standard in studio, agx in outdoor)
+        #[arg(long)]
+        tonemap: Option<String>,
+        /// Optional reference PNG: also writes a side-by-side <stem>_cmp.png comparison image
+        #[arg(long)]
+        compare: Option<PathBuf>,
     },
     /// Export an adaptive, part-preserving low-poly GLB with MikkTSpace UVs and baked PBR textures
     Game {
@@ -101,6 +129,18 @@ enum Cmd {
         /// Largest shape error in mm, in place of --quality. Forge uses as few triangles as this allows, up to --tris
         #[arg(long, default_value_t = 0.0)]
         max_error: f32,
+        /// UV atlas layout: auto (per-part on large multi-part assets), single, or part
+        #[arg(long, value_enum, default_value_t = AtlasMode::Auto)]
+        atlas: AtlasMode,
+        /// True geometric silhouette displacement from bump() before decimation (scale multiplier, e.g. 1.0)
+        #[arg(long, default_value_t = 0.0)]
+        displace: f32,
+        /// Multiply analytic ambient occlusion into base_color (0.0..1.0) for renderers that ignore glTF occlusionTexture
+        #[arg(long, default_value_t = 0.0)]
+        bake_ao: f32,
+        /// Export glass with alphaMode=BLEND RGBA fallback instead of KHR_materials_transmission
+        #[arg(long)]
+        alpha_glass: bool,
     },
     /// Export clean mesh + PBR maps and save a rigging-ready Blender .blend file in one command
     Handoff {
@@ -128,6 +168,18 @@ enum Cmd {
         /// Largest shape error in mm, in place of --quality. Forge uses as few triangles as this allows, up to --tris
         #[arg(long, default_value_t = 0.0)]
         max_error: f32,
+        /// UV atlas layout: auto, single, or part
+        #[arg(long, value_enum, default_value_t = AtlasMode::Auto)]
+        atlas: AtlasMode,
+        /// True geometric silhouette displacement from bump() before decimation
+        #[arg(long, default_value_t = 0.0)]
+        displace: f32,
+        /// Multiply analytic ambient occlusion into base_color (0.0..1.0)
+        #[arg(long, default_value_t = 0.0)]
+        bake_ao: f32,
+        /// Export glass with alphaMode=BLEND RGBA fallback
+        #[arg(long)]
+        alpha_glass: bool,
     },
     /// Query exact surface coordinates, normals, distances and part IDs (~10 ms, zero guesswork!)
     Probe {
@@ -162,6 +214,18 @@ enum Cmd {
         /// Largest shape error in mm, in place of --quality. Forge uses as few triangles as this allows, up to --tris
         #[arg(long, default_value_t = 0.0)]
         max_error: f32,
+        /// UV atlas layout: auto, single, or part
+        #[arg(long, value_enum, default_value_t = AtlasMode::Auto)]
+        atlas: AtlasMode,
+        /// True geometric silhouette displacement from bump() before decimation
+        #[arg(long, default_value_t = 0.0)]
+        displace: f32,
+        /// Multiply analytic ambient occlusion into base_color (0.0..1.0)
+        #[arg(long, default_value_t = 0.0)]
+        bake_ao: f32,
+        /// Export glass with alphaMode=BLEND RGBA fallback
+        #[arg(long)]
+        alpha_glass: bool,
     },
     /// Run the persistent GPU daemon in the foreground (normally auto-started)
     Daemon,
@@ -210,9 +274,9 @@ fn parse_decals(specs: &[String]) -> Result<Vec<(usize, PathBuf)>> {
         let (k, v) = s
             .split_once('=')
             .ok_or_else(|| anyhow::anyhow!("Invalid --decal `{s}` (expected SLOT=PATH, e.g. 0=crest.png)"))?;
-        let slot: usize = k.trim().parse().context("Decal slot must be 0..3")?;
-        if slot >= 4 {
-            anyhow::bail!("Decal slot {slot} out of range (0..3)");
+        let slot: usize = k.trim().parse().context("Decal slot must be 0..11")?;
+        if slot >= 12 {
+            anyhow::bail!("Decal slot {slot} out of range (0..11)");
         }
         out.push((slot, abs_path(Path::new(v.trim()))?));
     }
@@ -267,20 +331,40 @@ fn run() -> Result<()> {
             samples,
             close,
         },
-        Cmd::View { model, out, az, el, at, mode, size, samples, axis, offset } => Request::View {
-            model: abs_path(&model)?,
-            lib_dir,
-            out,
-            az,
-            el,
-            at,
-            mode,
-            size,
-            samples,
-            axis,
-            offset,
-        },
-        Cmd::Game { model, out, tris, quality, tex, res, maps, split_angle, lods, quads, decal, max_error } => Request::Game {
+        Cmd::View { model, out, az, el, at, mode, size, res, fov, lens, margin, samples, axis, offset, light, sun, ground_color, tonemap, compare } => {
+            let (width, height) = if let Some(ref rs) = res {
+                let (ws, hs) = rs
+                    .split_once('x')
+                    .or_else(|| rs.split_once('X'))
+                    .ok_or_else(|| anyhow::anyhow!("Invalid --res `{rs}` (expected WxH, e.g. 1024x768)"))?;
+                (ws.trim().parse::<u32>()?, hs.trim().parse::<u32>()?)
+            } else {
+                (size, size)
+            };
+            Request::View {
+                model: abs_path(&model)?,
+                lib_dir,
+                out: out.as_deref().map(abs_path).transpose()?,
+                az,
+                el,
+                at,
+                mode,
+                width,
+                height,
+                fov,
+                lens,
+                margin,
+                samples,
+                axis,
+                offset,
+                light,
+                sun,
+                ground_color,
+                tonemap,
+                compare: compare.as_deref().map(abs_path).transpose()?,
+            }
+        }
+        Cmd::Game { model, out, tris, quality, tex, res, maps, split_angle, lods, quads, decal, max_error, atlas, displace, bake_ao, alpha_glass } => Request::Game {
             model: abs_path(&model)?,
             lib_dir,
             out: out.as_deref().map(abs_path).transpose()?,
@@ -294,8 +378,12 @@ fn run() -> Result<()> {
             quads,
             decals: parse_decals(&decal)?,
             max_error,
+            atlas,
+            displace,
+            bake_ao,
+            alpha_glass,
         },
-        Cmd::Mesh { model, out, tris, quality, tex, res, maps, max_error } => Request::Game {
+        Cmd::Mesh { model, out, tris, quality, tex, res, maps, max_error, atlas, displace, bake_ao, alpha_glass } => Request::Game {
             model: abs_path(&model)?,
             lib_dir,
             out: out.as_deref().map(abs_path).transpose()?,
@@ -309,8 +397,12 @@ fn run() -> Result<()> {
             quads: false,
             decals: Vec::new(),
             max_error,
+            atlas,
+            displace,
+            bake_ao,
+            alpha_glass,
         },
-        Cmd::Handoff { model, out, tris, quality, tex, res, quads, quadriflow, decal, max_error } => Request::Handoff {
+        Cmd::Handoff { model, out, tris, quality, tex, res, quads, quadriflow, decal, max_error, atlas, displace, bake_ao, alpha_glass } => Request::Handoff {
             model: abs_path(&model)?,
             lib_dir,
             out: abs_path(&out)?,
@@ -322,6 +414,10 @@ fn run() -> Result<()> {
             quadriflow,
             decals: parse_decals(&decal)?,
             max_error,
+            atlas,
+            displace,
+            bake_ao,
+            alpha_glass,
         },
         Cmd::Probe { model, drop, ray, point } => Request::Probe {
             model: abs_path(&model)?,

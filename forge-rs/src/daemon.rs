@@ -7,9 +7,9 @@
 use crate::bake::bake_game_maps;
 use crate::check::run_check;
 use crate::dual_contour::extract_sparse_dc;
-use crate::glb::{write_glb, write_quad_obj};
+use crate::glb::{write_glb_opts, write_glb_parts, write_quad_obj};
 use crate::gpu::GpuEngine;
-use crate::preview::{run_preview, run_view};
+use crate::preview::{run_preview, run_view, ViewOptions};
 use crate::remesh::{build_game_mesh, decimate_to_error, triangles_to_quads};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -39,15 +39,24 @@ pub enum Request {
     View {
         model: PathBuf,
         lib_dir: PathBuf,
-        out: String,
+        out: Option<PathBuf>,
         az: f32,
         el: f32,
         at: Option<String>,
         mode: String,
-        size: u32,
+        width: u32,
+        height: u32,
+        fov: f32,
+        lens: Option<f32>,
+        margin: f32,
         samples: u32,
         axis: String,
         offset: f32,
+        light: String,
+        sun: Option<String>,
+        ground_color: Option<String>,
+        tonemap: Option<String>,
+        compare: Option<PathBuf>,
     },
     Game {
         model: PathBuf,
@@ -63,6 +72,10 @@ pub enum Request {
         quads: bool,
         decals: Vec<(usize, PathBuf)>,
         max_error: f32,
+        atlas: AtlasMode,
+        displace: f32,
+        bake_ao: f32,
+        alpha_glass: bool,
     },
     Handoff {
         model: PathBuf,
@@ -76,6 +89,10 @@ pub enum Request {
         quadriflow: usize,
         decals: Vec<(usize, PathBuf)>,
         max_error: f32,
+        atlas: AtlasMode,
+        displace: f32,
+        bake_ao: f32,
+        alpha_glass: bool,
     },
     Probe {
         model: PathBuf,
@@ -187,6 +204,23 @@ fn handle_inner(eng: &mut GpuEngine, req: Request) -> Result<(i32, String)> {
             // distance is wrong between samples, and reports specks the mesh does not have.
             if mesh_res > 0 && rep.errors.is_empty() {
                 let mesh = extract_sparse_dc(eng, &m, mesh_res)?;
+                if !mesh.verts.is_empty() {
+                    let (mut lo, mut hi) = (glam::Vec3::splat(f32::MAX), glam::Vec3::splat(f32::MIN));
+                    for &v in &mesh.verts {
+                        lo = lo.min(v.into());
+                        hi = hi.max(v.into());
+                    }
+                    let sz = hi - lo;
+                    let r3 = |v: glam::Vec3| [(v.x * 1e3).round() / 1e3, (v.y * 1e3).round() / 1e3, (v.z * 1e3).round() / 1e3];
+                    rep.info.retain(|i| !i.starts_with("Size: "));
+                    rep.info.insert(
+                        0,
+                        format!(
+                            "Size: {:.3} x {:.3} x {:.3} m (x, y, z). Surface spans {:?} to {:?}.",
+                            sz.x, sz.y, sz.z, r3(lo), r3(hi)
+                        ),
+                    );
+                }
                 let pieces = crate::check::mesh_pieces(&mesh);
                 rep.warnings.retain(|w| !w.contains("separate pieces do not touch"));
                 let total: f64 = pieces.iter().map(|p| p.area).sum();
@@ -231,20 +265,44 @@ fn handle_inner(eng: &mut GpuEngine, req: Request) -> Result<(i32, String)> {
         Request::Preview { model, lib_dir, size, samples, close } => {
             run_preview(eng, &model, &lib_dir, size, samples, &close)
         }
-        Request::View { model, lib_dir, out, az, el, at, mode, size, samples, axis, offset } => {
-            run_view(eng, &model, &lib_dir, &out, az, el, at.as_deref(), &mode, size, samples, &axis, offset)
+        Request::View { model, lib_dir, out, az, el, at, mode, width, height, fov, lens, margin, samples, axis, offset, light, sun, ground_color, tonemap, compare } => {
+            run_view(
+                eng,
+                &model,
+                &lib_dir,
+                &ViewOptions {
+                    out_path: out,
+                    az,
+                    el,
+                    at,
+                    mode,
+                    width,
+                    height,
+                    fov_deg: fov,
+                    lens_mm: lens,
+                    margin,
+                    samples,
+                    axis,
+                    offset,
+                    light,
+                    sun,
+                    ground_color,
+                    tonemap,
+                    compare,
+                },
+            )
         }
-        Request::Game { model, lib_dir, out, tris, quality, tex, res, maps, split_angle, lods, quads, decals, max_error } => {
+        Request::Game { model, lib_dir, out, tris, quality, tex, res, maps, split_angle, lods, quads, decals, max_error, atlas, displace, bake_ao, alpha_glass } => {
             for (slot, p) in &decals {
                 eng.load_decal_png(*slot, p)?;
             }
-            run_game_export(eng, &model, &lib_dir, out.as_deref(), tris, quality, tex, res, maps, split_angle, &lods, quads, max_error)
+            run_game_export(eng, &model, &lib_dir, out.as_deref(), tris, quality, tex, res, maps, split_angle, &lods, quads, max_error, atlas, displace, bake_ao, alpha_glass)
         }
-        Request::Handoff { model, lib_dir, out, tris, quality, tex, res, quads, quadriflow, decals, max_error } => {
+        Request::Handoff { model, lib_dir, out, tris, quality, tex, res, quads, quadriflow, decals, max_error, atlas, displace, bake_ao, alpha_glass } => {
             for (slot, p) in &decals {
                 eng.load_decal_png(*slot, p)?;
             }
-            run_handoff(eng, &model, &lib_dir, &out, tris, quality, tex, res, quads, quadriflow, max_error)
+            run_handoff(eng, &model, &lib_dir, &out, tris, quality, tex, res, quads, quadriflow, max_error, atlas, displace, bake_ao, alpha_glass)
         }
         Request::Probe { model, lib_dir, drops, rays, points } => {
             run_probe(eng, &model, &lib_dir, &drops, &rays, &points)
@@ -310,6 +368,17 @@ fn run_probe(
     Ok((0, out))
 }
 
+/// UV atlas layout: one shared atlas or one atlas per `@part` (higher texel density on large models).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+pub enum AtlasMode {
+    /// Use one atlas for small props and per-part atlases when a single atlas would exceed 4 mm/texel.
+    Auto,
+    /// Pack all parts into a single shared UV atlas and material.
+    Single,
+    /// Give each `@part` its own UV atlas (sized up to --tex) and its own glTF material.
+    Part,
+}
+
 /// How closely the game mesh follows the model, for the distance it is seen from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 pub enum Quality {
@@ -346,6 +415,10 @@ pub fn run_game_export(
     lods: &[usize],
     quads: bool,
     max_error_mm: f32,
+    atlas: AtlasMode,
+    displace: f32,
+    bake_ao: f32,
+    alpha_glass: bool,
 ) -> Result<(i32, String)> {
     let t0 = Instant::now();
     let model_abs = crate::canonical(model_path).unwrap_or_else(|_| model_path.to_path_buf());
@@ -368,6 +441,24 @@ pub fn run_game_export(
     }
     let dense_tris = dense.tris.len();
     let cell = dense.cell;
+    // Optional true geometric silhouette displacement from `bump()` before decimation!
+    if displace > 0.0 && !dense.verts.is_empty() {
+        let td = Instant::now();
+        let bp = eng.bake_points(&model, &dense.verts, 0.5 * cell, cell, false, true);
+        let max_d = 2.5 * cell;
+        for i in 0..dense.verts.len() {
+            let h = (bp.bump_h[i] * displace).clamp(-max_d, max_d);
+            if h.abs() > 1e-6 {
+                let n = bp.geom_n[i];
+                dense.verts[i][0] += n[0] * h;
+                dense.verts[i][1] += n[1] * h;
+                dense.verts[i][2] += n[2] * h;
+            }
+        }
+        if prof {
+            eprintln!("[prof] displace={:.3}s (scale={displace})", td.elapsed().as_secs_f64());
+        }
+    }
     let details = parse_details(&fs::read_to_string(&model_abs).unwrap_or_default())?;
     let detail = vertex_detail(&dense, &details);
     if prof {
@@ -432,9 +523,15 @@ pub fn run_game_export(
                 (share * diag, n)
             }
         };
-        // Patches smaller than this join the part around them: a few times the error target, or
-        // two triangles across at the budget, up to the prop size.
-        let island = if target.is_finite() { 4.0 * target } else if cap > 0 { (4.0 * Quality::Prop.target().0 * diag).min(2.0 * (2.0 * area / cap as f64).sqrt()) } else { 0.0 };
+        // Patches smaller than this join the part around them: capped at 8 cm so small named
+        // features (straps, finials, handles) on large models are never erased.
+        let island = if target.is_finite() {
+            (4.0 * target).min(0.08)
+        } else if cap > 0 {
+            (4.0 * Quality::Prop.target().0 * diag).min(2.0 * (2.0 * area / cap as f64).sqrt()).min(0.08)
+        } else {
+            0.0
+        };
         let mut limit = if target.is_finite() { target / 2.0 } else { f64::INFINITY };
         let mut attempt = 0;
         let mut limit_note = String::new();
@@ -582,29 +679,7 @@ pub fn run_game_export(
             limit *= (0.9 * target / cur.4.p99).max(0.25);
             prev = Some(cur);
         };
-        let t4 = Instant::now();
-        let game_mesh = build_game_mesh(&verts, &tris_v, &tri_parts, &tri_glass, split_angle, ltex)?;
-        if prof { eprintln!("[prof] uv+mikkt={:.3}s ({} verts), open edges {}", t4.elapsed().as_secs_f64(), game_mesh.pos.len(), crate::check::open_edges(&game_mesh.pos, &game_mesh.tris)); }
-
-        let t5 = Instant::now();
-        let (baked_maps, texel_m) = bake_game_maps(eng, &model, &game_mesh, ltex, cell, fid.p99 as f32)?;
-        if prof { eprintln!("[prof] bake={:.3}s", t5.elapsed().as_secs_f64()); }
-
-        let t6 = Instant::now();
-        let bytes = write_glb(&out_path, &game_mesh, &baked_maps, &model.part_names, save_maps)?;
-        let quad_note = if quads {
-            let qm = triangles_to_quads(&game_mesh, 35.0);
-            let qpath = out_path.with_extension("obj");
-            let _ = write_quad_obj(&qpath, &qm, &baked_maps, &model.part_names)?;
-            format!(" | Quads: {} quads + {} tris -> {}", qm.quad_count, qm.tri_count, qpath.display())
-        } else {
-            String::new()
-        };
-        if prof { eprintln!("[prof] glb={:.3}s", t6.elapsed().as_secs_f64()); }
-        let out_abs = crate::canonical(&out_path).unwrap_or(out_path);
-
-        // Flat triangles have no area, so losing them in the unwrap leaves no visible hole.
-        let area = |v: &[[f32; 3]], t: &[[u32; 3]]| -> f64 {
+        let tri_area = |v: &[[f32; 3]], t: &[[u32; 3]]| -> f64 {
             t.iter()
                 .map(|t| {
                     let [a, b, c] = t.map(|i| glam::Vec3::from(v[i as usize]));
@@ -612,21 +687,151 @@ pub fn run_game_export(
                 })
                 .sum()
         };
-        let before = area(&verts, &tris_v);
-        let lost = (before - area(&game_mesh.pos, &game_mesh.tris)) / before.max(1e-30);
+        let before = tri_area(&verts, &tris_v);
+
+        let mut unique_pids: Vec<i32> = tri_parts.clone();
+        unique_pids.sort_unstable();
+        unique_pids.dedup();
+        let est_single_texel = (before / (0.65 * (ltex as f64) * (ltex as f64))).sqrt();
+        let use_per_part = match atlas {
+            AtlasMode::Single => false,
+            AtlasMode::Part => !quads && unique_pids.len() > 1,
+            AtlasMode::Auto => !quads && unique_pids.len() > 1 && est_single_texel > 0.004,
+        };
+
+        let (total_verts, total_tris, kept_area, bytes, nmaps_desc, texel_m, quad_note, part_counts, bounds_lo, bounds_hi) = if use_per_part {
+            // Split mesh by part ID so each part gets its own clean UV atlas & glTF material.
+            let mut by_part: std::collections::BTreeMap<i32, Vec<usize>> = std::collections::BTreeMap::new();
+            for (ti, &pid) in tri_parts.iter().enumerate() {
+                by_part.entry(pid).or_default().push(ti);
+            }
+            let part_areas: std::collections::BTreeMap<i32, f64> = by_part
+                .iter()
+                .map(|(&pid, idxs)| {
+                    let a: f64 = idxs
+                        .iter()
+                        .map(|&ti| {
+                            let [a, b, c] = tris_v[ti].map(|i| glam::Vec3::from(verts[i as usize]));
+                            0.5 * (b - a).cross(c - a).length() as f64
+                        })
+                        .sum();
+                    (pid, a)
+                })
+                .collect();
+            let max_part_area = part_areas.values().copied().fold(1e-12f64, f64::max);
+
+            let t4 = Instant::now();
+            let mut part_entries: Vec<(i32, crate::mesh_types::GameMesh, crate::mesh_types::BakedMaps)> = Vec::with_capacity(by_part.len());
+            let mut part_counts = std::collections::BTreeMap::<i32, usize>::new();
+            let mut area_weighted_texel = 0.0f64;
+            let mut total_part_area = 0.0f64;
+            let mut total_maps = 0usize;
+            let (mut blo, mut bhi) = (glam::Vec3::splat(f32::MAX), glam::Vec3::splat(f32::MIN));
+
+            for (pid, idxs) in &by_part {
+                let mut remap = vec![u32::MAX; verts.len()];
+                let mut pv = Vec::new();
+                let mut pt = Vec::with_capacity(idxs.len());
+                let mut pp = Vec::with_capacity(idxs.len());
+                let mut pg = Vec::with_capacity(idxs.len());
+                for &ti in idxs {
+                    let t = tris_v[ti];
+                    pt.push(t.map(|v| {
+                        if remap[v as usize] == u32::MAX {
+                            remap[v as usize] = pv.len() as u32;
+                            pv.push(verts[v as usize]);
+                        }
+                        remap[v as usize]
+                    }));
+                    pp.push(tri_parts[ti]);
+                    pg.push(tri_glass[ti]);
+                }
+                let pa = part_areas[pid];
+                let ratio = (pa / max_part_area).sqrt();
+                let ptex = ((ltex as f64 * ratio).ceil() as u32).next_power_of_two().clamp(512.min(ltex), ltex);
+                let tp0 = Instant::now();
+                let pm = build_game_mesh(&pv, &pt, &pp, &pg, split_angle, ptex)?;
+                let tu = tp0.elapsed().as_secs_f64();
+                let tb0 = Instant::now();
+                let (pmaps, ptexel) = bake_game_maps(eng, &model, &pm, ptex, cell, fid.p99 as f32, bake_ao)?;
+                if prof {
+                    eprintln!("[prof] part {pid} ({} tris, {ptex}px): uv={tu:.2}s bake={:.2}s ({:.1} mm/texel)", pm.tris.len(), tb0.elapsed().as_secs_f64(), ptexel * 1000.0);
+                }
+                for &v in &pm.pos {
+                    blo = blo.min(v.into());
+                    bhi = bhi.max(v.into());
+                }
+                part_counts.insert(*pid, pm.tris.len());
+                area_weighted_texel += pa * (ptexel as f64);
+                total_part_area += pa;
+                total_maps += 3
+                    + usize::from(pmaps.transmission.is_some())
+                    + usize::from(pmaps.emission.is_some())
+                    + usize::from(pmaps.coat_sheen.is_some());
+                part_entries.push((*pid, pm, pmaps));
+            }
+            if prof { eprintln!("[prof] per-part uv+bake={:.3}s ({} parts)", t4.elapsed().as_secs_f64(), part_entries.len()); }
+
+            let t6 = Instant::now();
+            let bytes = write_glb_parts(&out_path, &part_entries, &model.part_names, save_maps, alpha_glass)?;
+            if prof { eprintln!("[prof] glb={:.3}s", t6.elapsed().as_secs_f64()); }
+
+            let tv: usize = part_entries.iter().map(|(_, m, _)| m.pos.len()).sum();
+            let tt: usize = part_entries.iter().map(|(_, m, _)| m.tris.len()).sum();
+            let ka: f64 = part_entries.iter().map(|(_, m, _)| tri_area(&m.pos, &m.tris)).sum();
+            let avg_texel = (area_weighted_texel / total_part_area.max(1e-12)) as f32;
+            let desc = format!("{total_maps} per-part maps (up to {ltex} x {ltex})");
+            (tv, tt, ka, bytes, desc, avg_texel, String::new(), part_counts, blo, bhi)
+        } else {
+            let t4 = Instant::now();
+            let game_mesh = build_game_mesh(&verts, &tris_v, &tri_parts, &tri_glass, split_angle, ltex)?;
+            if prof { eprintln!("[prof] uv+mikkt={:.3}s ({} verts), open edges {}", t4.elapsed().as_secs_f64(), game_mesh.pos.len(), crate::check::open_edges(&game_mesh.pos, &game_mesh.tris)); }
+
+            let t5 = Instant::now();
+            let (baked_maps, texel_m) = bake_game_maps(eng, &model, &game_mesh, ltex, cell, fid.p99 as f32, bake_ao)?;
+            if prof { eprintln!("[prof] bake={:.3}s", t5.elapsed().as_secs_f64()); }
+
+            let t6 = Instant::now();
+            let bytes = write_glb_opts(&out_path, &game_mesh, &baked_maps, &model.part_names, save_maps, alpha_glass)?;
+            let quad_note = if quads {
+                let qm = triangles_to_quads(&game_mesh, 35.0);
+                let qpath = out_path.with_extension("obj");
+                let _ = write_quad_obj(&qpath, &qm, &baked_maps, &model.part_names)?;
+                format!(" | Quads: {} quads + {} tris -> {}", qm.quad_count, qm.tri_count, qpath.display())
+            } else {
+                String::new()
+            };
+            if prof { eprintln!("[prof] glb={:.3}s", t6.elapsed().as_secs_f64()); }
+
+            let mut part_counts = std::collections::BTreeMap::<i32, usize>::new();
+            for &pid in &game_mesh.tri_parts {
+                *part_counts.entry(pid).or_insert(0) += 1;
+            }
+            let (mut blo, mut bhi) = (glam::Vec3::splat(f32::MAX), glam::Vec3::splat(f32::MIN));
+            for &v in &game_mesh.pos {
+                blo = blo.min(v.into());
+                bhi = bhi.max(v.into());
+            }
+            let nmaps = 3
+                + usize::from(baked_maps.transmission.is_some())
+                + usize::from(baked_maps.emission.is_some())
+                + usize::from(baked_maps.coat_sheen.is_some());
+            let ka = tri_area(&game_mesh.pos, &game_mesh.tris);
+            let desc = format!("{nmaps} maps at {ltex} x {ltex}");
+            (game_mesh.pos.len(), game_mesh.tris.len(), ka, bytes, desc, texel_m, quad_note, part_counts, blo, bhi)
+        };
+        let out_abs = crate::canonical(&out_path).unwrap_or(out_path);
+
+        let lost = (before - kept_area) / before.max(1e-30);
         let holes = if lost > 1e-6 {
             format!(
                 "\nHoles: {:.4}% of the surface was lost in the UV unwrap ({} triangles). Export with a higher --res, or report this as a bug.",
                 lost * 100.0,
-                tris_v.len().saturating_sub(game_mesh.tris.len())
+                tris_v.len().saturating_sub(total_tris)
             )
         } else {
             String::new()
         };
-        let mut part_counts = std::collections::BTreeMap::<i32, usize>::new();
-        for &pid in &game_mesh.tri_parts {
-            *part_counts.entry(pid).or_insert(0) += 1;
-        }
         let breakdown: Vec<String> = part_counts
             .iter()
             .map(|(pid, cnt)| {
@@ -635,27 +840,24 @@ pub fn run_game_export(
                 format!("{pid}={nm}({cnt}, {:.2} mm)", e * 1e3)
             })
             .collect();
-        let nmaps = 3
-            + usize::from(baked_maps.transmission.is_some())
-            + usize::from(baked_maps.emission.is_some())
-            + usize::from(baked_maps.coat_sheen.is_some());
         let secs = t0.elapsed().as_secs_f64();
+        let r3 = |v: glam::Vec3| [(v.x * 1e3).round() / 1e3, (v.y * 1e3).round() / 1e3, (v.z * 1e3).round() / 1e3];
 
         let _ = writeln!(
             summary,
-            "GLB: {}\n{} vertices, {} triangles (from {}), {} part(s), {} maps at {} x {}, {:.2} mm/texel, {:.1} MB ({:.2} s){}\nParts (triangles, 99% shape error): {}\nShape error: median {:.3} mm, 99% under {:.3} mm{}, largest {:.3} mm. Wrong part on {:.2}% of the surface. Facing the wrong way: {:.3}%.{}",
+            "GLB: {}\n{} vertices, {} triangles (from {}), {} part(s), {}, {:.2} mm/texel, {:.1} MB ({:.2} s){}\nBounds: {:?} .. {:?}\nParts (triangles, 99% shape error): {}\nShape error: median {:.3} mm, 99% under {:.3} mm{}, largest {:.3} mm. Wrong part on {:.2}% of the surface. Facing the wrong way: {:.3}%.{}",
             out_abs.display(),
-            game_mesh.pos.len(),
-            game_mesh.tris.len(),
+            total_verts,
+            total_tris,
             dense_tris,
             part_counts.len(),
-            nmaps,
-            ltex,
-            ltex,
+            nmaps_desc,
             texel_m * 1000.0,
             bytes as f64 / 1e6,
             secs,
             quad_note,
+            r3(bounds_lo),
+            r3(bounds_hi),
             breakdown.join(", "),
             fid.p50 * 1000.0,
             fid.p99 * 1000.0,
@@ -681,6 +883,10 @@ fn run_handoff(
     quads: bool,
     quadriflow: usize,
     max_error: f32,
+    atlas: AtlasMode,
+    displace: f32,
+    bake_ao: f32,
+    alpha_glass: bool,
 ) -> Result<(i32, String)> {
     let glb_tmp = out_blend.with_extension("glb");
     let (_, mut out_text) = run_game_export(
@@ -697,6 +903,10 @@ fn run_handoff(
         &[],
         quads,
         max_error,
+        atlas,
+        displace,
+        bake_ao,
+        alpha_glass,
     )?;
     let handoff_script = lib_dir
         .parent()

@@ -35,6 +35,7 @@ pub fn bake_game_maps(
     tex_size: u32,
     cell: f32,
     mesh_err: f32,
+    bake_ao: f32,
 ) -> Result<(BakedMaps, f32)> {
     let s = tex_size as usize;
     let npix = s * s;
@@ -232,7 +233,7 @@ pub fn bake_game_maps(
         for (j, &k) in wrong.iter().enumerate() {
             if Vec3::from(again.geom_n[j]).dot(nrm(k)) > Vec3::from(baked.geom_n[k]).dot(nrm(k)) {
                 macro_rules! take { ($($f:ident),*) => { $( baked.$f[k] = again.$f[j]; )* } }
-                take!(pos, geom_n, shade_n, color, rough, metal, ao, sss, emit, trans, part, coat, coat_rough, sheen, aniso);
+                take!(pos, geom_n, shade_n, color, rough, metal, ao, sss, emit, emit_rgb, bump_h, trans, part, coat, coat_rough, sheen, aniso);
             }
         }
         if std::env::var("FORGE_PROFILE").is_ok() {
@@ -248,7 +249,10 @@ pub fn bake_game_maps(
     let mut cov_trn = vec![[0u8; 3]; ncov];
 
     let has_glass = mesh.tri_glass.iter().any(|&g| g) || baked.trans.iter().any(|&t| t > 0.05);
-    let emax: f32 = baked.emit.iter().copied().fold(0.0f32, f32::max);
+    let emax: f32 = baked
+        .emit_rgb
+        .iter()
+        .fold(0.0f32, |m, e| m.max(e[0]).max(e[1]).max(e[2]));
     let has_emit = emax > 1e-3;
     let has_coat_sheen = baked.coat.iter().any(|&c| c > 0.01) || baked.sheen.iter().any(|&s| s > 0.01);
     let mut cov_emi = if has_emit { vec![[0u8; 3]; ncov] } else { Vec::new() };
@@ -263,7 +267,12 @@ pub fn bake_game_maps(
         .for_each(|(k, (((oc, oo), on), ot))| {
             let px = covered_idx[k];
             let c = baked.color[k];
-            *oc = [linear_to_srgb_u8(c[0]), linear_to_srgb_u8(c[1]), linear_to_srgb_u8(c[2])];
+            let ao_mul = 1.0 - bake_ao.clamp(0.0, 1.0) * (1.0 - baked.ao[k]);
+            *oc = [
+                linear_to_srgb_u8(c[0] * ao_mul),
+                linear_to_srgb_u8(c[1] * ao_mul),
+                linear_to_srgb_u8(c[2] * ao_mul),
+            ];
 
             // ORM: R = AO, G = Roughness, B = Metallic (standard glTF 2.0 packing!)
             *oo = [norm_u8(baked.ao[k]), norm_u8(baked.rough[k]), norm_u8(baked.metal[k])];
@@ -290,13 +299,13 @@ pub fn bake_game_maps(
         });
 
     if has_emit {
+        let inv_emax = 1.0 / emax;
         cov_emi.par_iter_mut().enumerate().for_each(|(k, oe)| {
-            let c = baked.color[k];
-            let sc = baked.emit[k] / emax;
+            let e = baked.emit_rgb[k];
             *oe = [
-                linear_to_srgb_u8(c[0] * sc),
-                linear_to_srgb_u8(c[1] * sc),
-                linear_to_srgb_u8(c[2] * sc),
+                linear_to_srgb_u8(e[0] * inv_emax),
+                linear_to_srgb_u8(e[1] * inv_emax),
+                linear_to_srgb_u8(e[2] * inv_emax),
             ];
         });
     }

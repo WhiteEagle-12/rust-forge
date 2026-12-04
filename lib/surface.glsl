@@ -49,6 +49,7 @@ Material surfaceMaterial(vec3 p, vec3 n, out Surf s) {
 }
 vec3 bumpNormal(vec3 p, vec3 n, Material m, float e) {
 #ifdef FORGE_HAS_BUMP
+    gBumpN = n;
     float h = bump(p, m);
     vec3 g = vec3(bump(p + vec3(e, 0, 0), m) - h, bump(p + vec3(0, e, 0), m) - h, bump(p + vec3(0, 0, e), m) - h) / e;
     return safeNormalize(n - (g - n * dot(n, g)));

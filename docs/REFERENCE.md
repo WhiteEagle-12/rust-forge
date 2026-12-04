@@ -7,7 +7,7 @@ Generated from `lib/forge.glsl` and `lib/crane_sdf.glsl`. Read those files for t
 
 ### Materials
 
-- `struct Material { vec3 color; float rough; float metal; float sss; float emit; float trans; float part; float coat; float coatRough; float sheen; float aniso; };`: color is LINEAR rgb. part is a categorical index: each part becomes one named mesh object. coat and coatRough: clear lacquer layer (wet eyes, enamel, car paint). sheen: soft rim on cloth and fur. aniso: stretched highlight along the brush direction (brushed metal), 0 to 1.
+- `struct Material { vec3 color; float rough; float metal; float sss; float emit; float trans; float part; float coat; float coatRough; float sheen; float aniso; vec3 emitColor; };`: color is LINEAR rgb. part is a categorical index: each part becomes one named mesh object. coat and coatRough: clear lacquer layer (wet eyes, enamel, car paint). sheen: soft rim on cloth and fur. aniso: stretched highlight along the brush direction (brushed metal), 0 to 1.
 - `struct Field { float d; Material m; };`
 - `struct Surf { vec3 n; float edge; float crease; float occ; };  // convex edge, concave crease, occlusion: all 0..1`
 - `Material mat(vec3 srgb, float rough, float metal)`
@@ -15,6 +15,8 @@ Generated from `lib/forge.glsl` and `lib/crane_sdf.glsl`. Read those files for t
 - `Material withCoat(Material m, float coat, float coatRough)`: Clear lacquer layer: coat 0 to 1, coatRough is the roughness of the lacquer itself.
 - `Material withSheen(Material m, float sheen)`: Soft velvet rim light: 0 to 1. Use about 0.5 for cloth, fur and moss.
 - `Material withAniso(Material m, float aniso)`: Anisotropic (brushed) highlight: 0 to 1.
+- `Material withEmit(Material m, vec3 srgb, float strength)`: Independent emission colour (sRGB) and strength, separate from diffuse base color so glow does not wash out in daylight.
+- `vec3 materialEmit(Material m)`: Linear HDR emission radiance for a material. Falls back to m.color * m.emit when emitColor is unset.
 - `Material mixMat(Material a, Material b, float t)`
 - `Material mSteel()`: Presets. Change any field after the call: Material m = mSteel(); m.rough = 0.2;
 - `Material mSteelDark()`
@@ -113,6 +115,12 @@ Generated from `lib/forge.glsl` and `lib/crane_sdf.glsl`. Read those files for t
 - `float sdArc2(vec2 p, vec2 sc, float ra, float rb)`: Ring segment: sc = (sin, cos) of the half angle, centred on +Y; ra = radius, rb = half width.
 - `float sdStar2(vec2 p, float r, float n, float m)`: Five-point star style shape: n points, outer radius r, inner ratio m in (2, n).
 - `float sdGear2(vec2 p, float r, float n, float depth)`: Involute-like gear outline: pitch radius r, n teeth, tooth depth (root to tip).
+- `float sdPointedArch2(vec2 uv, float halfW, float yBot, float ySpring)`: Pointed (equilateral Gothic) arch in 2D: half width halfW, bottom yBot, springing ySpring.
+- `vec3 voronoi2(vec2 x)`: 2D Voronoi cellular pattern: returns (distance to nearest cell edge, cell hash 0..1, distance to cell center).
+- `float sdGableRoof(vec3 p, float halfW, float halfL, float height, float thick)`: Pitched gable roof slab along Z: half width halfW (X), half length halfL (Z), peak height above y=0, slab thickness thick.
+- `float sdSpire(vec3 p, float baseApothem, float height, float sides, float flare)`: Polygonal spire with optional concave bell-cast flare (flare = 0..0.35). Base at y = 0, apex at y = height.
+- `vec4 ashlarPattern(vec2 uv, float courseH, float blockL)`: Stylized ashlar stone masonry pattern in 2D (metres). Returns (distToMortar, blockHash 0..1, localV 0..1, localU 0..1).
+- `vec3 shinglePattern(vec2 uv, float rowH, float tileW, float scalloped)`: Overlapping roof shingle pattern in 2D (metres). scalloped in 0..1 rounds the bottom edge (fish-scale). Returns (distToEdge, tileHash 0..1, rowFrac 0..1 where 0 = bottom lip).
 - `vec2 lathe(vec3 p)`: Revolve a 2D shape around Y: evaluate the 2D shape at lathe(p). x = radius, y = height.
 - `float sdLathe(vec3 p, vec2 prof[16], int n)`: Lathe a profile. prof[i] = (radius, height) from the bottom to the top, up to 16 points. The outline closes on the axis. Subtract a small value from the result to round all corners.
 
@@ -190,13 +198,20 @@ Generated from `lib/forge.glsl` and `lib/crane_sdf.glsl`. Read those files for t
 - `SweepFrame evalCubicFrame(vec3 p, vec3 a, vec3 b, vec3 c, vec3 d, float twistRad)`: Closest point on the cubic Bezier (a, b, c, d), with a cross-section frame carried smoothly along the curve (no flips, no jumps at segment joins) and turned by twistRad * t. At t = 0, uv.y points toward world +Y (toward +X if the curve starts vertical). Pass sf.uv to any 2D shape, then close it with sdSweepCap.
 - `float sdSweepCap(float profile2d, SweepFrame sf, float halfCap)`: Close a sweep: profile2d is any 2D distance at sf.uv (sdBox2, sdStar2, sdGear2, sdSpline2, a blade outline). halfCap extends the solid past each end of the curve (0 = flat cut exactly at the end points).
 
-### Image decals and heightmaps (dev tree gpu only)
+### Image textures, decals and heightmaps (gpu)
 
-- `vec4 sampleDecal(int slot, vec2 uv)`: RGBA of image slot 0..3 at uv (0..1, v up). Returns vec4(0) outside the image.
+- `vec4 sampleTex(int slot, vec2 uv)`: Sample image slot 0..11 directly (wraps seamlessly when loaded with // @tex).
+- `vec4 sampleDecal(int slot, vec2 uv)`: RGBA of image slot 0..11 at uv (0..1). Returns vec4(0) outside the image (for planar stickers).
 - `vec4 sampleDecalPlanar(int slot, vec3 p, vec3 origin, vec3 right, vec3 up, vec2 size)`: Project an image straight onto the model, like a sticker seen from the front. origin is the image centre; right and up are its directions; size is its width and height in metres. It goes through the model, so mask it by part.
+- `vec4 sampleTexTriplanar(int slot, vec3 p, vec3 n, float scale)`: Seamless triplanar projection for a repeating texture (// @tex N path). scale = repeats per metre. Keeps PNG top oriented toward +Y on vertical walls.
+- `vec4 sampleTexBox(int slot, vec3 p, vec3 n, float scale)`: Sharp box-projected repeating texture (no blurry triplanar blend on corners). scale = repeats per metre.
+- `void applyPbrTriplanar(inout Material m, vec3 p, vec3 n, float scale, int albedoSlot, int roughSlot, int metalSlot)`: Apply a full PBR image texture set via triplanar projection. Pass -1 to skip roughSlot or metalSlot.
 - `vec4 sampleDecalTriplanar(int slot, vec3 p, vec3 n, float scale)`: Tile an image over the model from three sides and blend by the normal n. scale = repeats per metre.
-- `void applyDecal(inout Material m, vec4 rgba, float roughOverride)`: Paint a decal sample over m by its alpha. roughOverride < 0 keeps the roughness under the decal.
+- `void applyDecal(inout Material m, vec4 rgba, float roughOverride)`: Paint a decal or texture sample over m by its alpha (converting sRGB to linear). roughOverride < 0 keeps roughness.
+- `void applyTex(inout Material m, vec4 rgba, float roughOverride)`
 - `float bumpHeightmap(int slot, vec2 uv, float heightMeters)`: Relief from the red channel of an image slot, in metres (use inside bump()). 0 outside the image.
+- `float bumpTexTriplanar(int slot, vec3 p, vec3 n, float scale, float heightMeters)`: Triplanar luminance relief from a repeating texture slot (// @tex N path), in metres (use inside bump()).
+- `float bumpTexTriplanar(int slot, vec3 p, float scale, float heightMeters)`
 
 ### Scattered instances (dev tree gpu only)
 

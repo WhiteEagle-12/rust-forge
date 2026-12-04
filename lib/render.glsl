@@ -104,7 +104,7 @@ vec3 shadeBeauty(vec3 p, vec3 gn, vec3 n, vec3 v, Material m, float ao) {
     float vis = m.rough < 0.5 ? mix(softShadow(p + gn * 0.004 * uScale, r, 5.0), 1.0, smoothstep(0.2, 0.5, m.rough)) : 1.0;
     float specAO = clamp(pow(nv + ao, exp2(-16.0 * m.rough - 1.0)) - 1.0 + ao, 0.0, 1.0);
     col += spec / float(COUNT) * specAO * mix(0.12, 1.0, vis);
-    col += m.color * m.emit;
+    col += materialEmit(m);
     return col;
 }
 vec3 partColor(float id) { return 0.25 + 0.75 * vec3(fract(id * 0.618 + 0.11), fract(id * 0.371 + 0.57), fract(id * 0.839 + 0.31)); }
