@@ -1,6 +1,6 @@
 ---
 name: rust-forge
-description: Build, sculpt, iterate on, and export 3D models in code using Rust Forge (GPU SDF engine, ~100x-300x faster per preview than Blender) with adaptive low-poly GLB/LOD/quad export and one-command Blender handoff. Use for creating or roughing out 3D props, weapons, armor, relics, architecture, hard-surface assets, statues, or organic creature/character base meshes, or whenever asked for Rust Forge or SDF modeling. Hand off to Blender via `forge handoff` once Forge finishes what it can do if the task needs rigging, animation, hair/fur strands, cloth/physics simulation, or paper-thin sheets.
+description: Build, sculpt, and export 3D models in code using Rust Forge (GPU SDF engine, ~100x-300x faster per preview than Blender) with adaptive low-poly GLB/LOD/quad export and one-command Blender handoff. Use for creating or roughing out 3D props, weapons, armor, relics, architecture, hard-surface assets, statues, or organic creature/character base meshes, or whenever asked for Rust Forge or SDF modeling. Hand off to Blender via `forge handoff` once Forge finishes what it can do if the task needs rigging, animation, hair/fur strands, cloth/physics simulation, or paper-thin sheets.
 ---
 
 # Rust Forge
@@ -21,7 +21,7 @@ Rust Forge turns one GLSL SDF file (`model.glsl`) into a 3D model on the GPU wit
 2. **Check & probe (free, ~0.01–2 s):**
    - `forge check model.glsl` — compiles, checks bounds, floating pieces, and distance gradient health, and pre-warms the preview shader in the background daemon.
    - `forge probe model.glsl --drop X,Z` / `--ray X,Y,Z,DX,DY,DZ` / `--point X,Y,Z` — returns exact millimeter surface hit, normal, signed distance, and part ID. Use this instead of guessing coordinates to seat sub-parts flush with zero floating or intersection.
-3. **Iterate rapidly with previews (~0.25–0.75 s after `check`):**
+3. **Preview (~0.25–0.75 s after `check`):** A preview is fast, but each image you read costs tokens. Make all the edits you planned, then preview once to check them. Stop when the model meets the brief. Do not preview or polish more because previews are fast.
    - `forge preview model.glsl [--close X,Y,Z,R[,AZ,EL]]` — renders a labelled 9-view Cycles-matched sheet (hero, front, right, back left, top, two clay views, front left, parts) plus close-ups into `rounds/NNN/`. Negative coordinates work directly. Open every image with the Read tool before editing.
    - `forge view model.glsl -o v.png --mode beauty|clay|albedo|normals|parts|steps|slice [--axis x|y|z --offset 0.0]`
 4. **Export game-ready assets or hand off to Blender:**
@@ -30,7 +30,7 @@ Rust Forge turns one GLSL SDF file (`model.glsl`) into a 3D model on the GPU wit
 
 ## What Rust Forge cannot do — hand off to Blender
 
-**Rule:** Do all static modeling, roughout, proportions, anatomy, hard-surface detail, booleans, fillets, decals, scatter, and procedural materials in Rust Forge first (to get 100×+ faster visual iteration). **As soon as you finish what Forge can do, run `forge handoff` and move into Blender** if the task requires any of the following:
+**Rule:** Do all static modeling, roughout, proportions, anatomy, hard-surface detail, booleans, fillets, decals, scatter, and procedural materials in Rust Forge first, because each check is 100×+ faster than in Blender. **As soon as you finish what Forge can do, run `forge handoff` and move into Blender** if the task requires any of the following:
 
 - **Rigging, skinning, weight painting, shape keys, and skeletal animation** (armatures, IK, walk/combat cycles, `.canim`, `motion-loop`).
   - *Prep before handoff:* sculpt characters/creatures in a clean neutral **A-pose or T-pose** with separated limbs and fingers so volumetric meshing does not fuse them, and put rigid attachments (weapons, pauldrons, eyes, armor plates) in separate `@part`s.

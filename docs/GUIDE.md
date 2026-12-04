@@ -15,7 +15,7 @@ Run the `forge` binary in `forge-rs/target/release/`. It finds `lib/` next to th
 | `forge game model.glsl` | free | Exports `model.glb` for game engines and other 3D tools: a low-poly mesh with UV maps and baked maps (base colour, metal-rough, normal, emission). One named node for each part. The shape sets the triangle count (see below). About 2–15 s. |
 | `forge mesh model.glsl` | free | Same as `game`, with `--quality hero` and 4096 maps. |
 
-Run `check` as often as you like before you use a round. The preview uses the same lights, background and exposure as the final studio render. Read the sheet image after each preview. The sheet has: front right (large), front, right side, back left, top, two clay views (form only, no colour), front left, and a parts view (one flat colour for each part).
+`check` is cheap: use it to catch errors before you preview. Preview when you have changes to check, not after each small edit. The preview uses the same lights, background and exposure as the final studio render. Read the sheet image after each preview. The sheet has: front right (large), front, right side, back left, top, two clay views (form only, no colour), front left, and a parts view (one flat colour for each part).
 
 Compile errors name the line in your file. The checks report: parts cut off by the bounds, pieces that float, bad distances, and the real size.
 
