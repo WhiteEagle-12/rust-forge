@@ -336,7 +336,12 @@ pub fn run_game_export(
     crate::check::drop_air_pockets(&mut dense);
     let dense_tris = dense.tris.len();
     let cell = dense.cell;
-    if prof { eprintln!("[prof] dc={:.3}s ({dense_tris} tris)", t1.elapsed().as_secs_f64()); }
+    if prof {
+        eprintln!("[prof] dc={:.3}s ({dense_tris} tris)", t1.elapsed().as_secs_f64());
+        let f = crate::check::mesh_fidelity(eng, &model, &dense.verts, &dense.tris, &dense.tri_parts, cell);
+        eprintln!("[prof] dense open edges {}", crate::check::open_edges(&dense.verts, &dense.tris));
+        eprintln!("[prof] dense: median {:.4} mm, p99 {:.4} mm, wrong part {:.3}%, flipped {:.3}%", f.p50 * 1e3, f.p99 * 1e3, f.wrong_part * 100.0, f.flipped * 100.0);
+    }
 
     let base_out = out_opt
         .map(PathBuf::from)
@@ -371,21 +376,51 @@ pub fn run_game_export(
         } else {
             (dense.verts.clone(), dense.tris.clone(), dense.tri_parts.clone(), dense.tri_glass.clone())
         };
-        if prof { eprintln!("[prof] decimate={:.3}s (-> {} tris)", t2.elapsed().as_secs_f64(), tris_v.len()); }
+        if prof { eprintln!("[prof] decimate={:.3}s (-> {} tris), open edges {}", t2.elapsed().as_secs_f64(), tris_v.len(), crate::check::open_edges(&verts, &tris_v)); }
 
         let t3 = Instant::now();
-        let (proj_v, _) = eng.project_points(&model, &verts, 0.25 * cell, 0.45 * cell, true);
+        let (mut proj_v, _) = eng.project_points(&model, &verts, 0.25 * cell, 0.45 * cell, true);
+        // Where projection collapses a triangle, keep its corners where they were. Dropping the
+        // triangle would leave a crack.
+        let area2 = |v: &[[f32; 3]], t: [u32; 3]| {
+            let [a, b, c] = t.map(|i| glam::Vec3::from(v[i as usize]));
+            (b - a).cross(c - a).length_squared()
+        };
+        for &t in &tris_v {
+            if area2(&proj_v, t) <= 1e-18 && area2(&verts, t) > 1e-18 {
+                for i in t {
+                    proj_v[i as usize] = verts[i as usize];
+                }
+            }
+        }
         verts = proj_v;
 
+        // Collapse the shortest edge of each flat triangle, so its neighbours close up, then drop
+        // the triangles that became flat.
+        let mut weld: Vec<u32> = (0..verts.len() as u32).collect();
+        fn root(w: &mut [u32], mut i: u32) -> u32 {
+            while w[i as usize] != i {
+                w[i as usize] = w[w[i as usize] as usize];
+                i = w[i as usize];
+            }
+            i
+        }
+        for &t in &tris_v {
+            if area2(&verts, t) <= 1e-18 {
+                let d = |i: usize, j: usize| (glam::Vec3::from(verts[t[i] as usize]) - glam::Vec3::from(verts[t[j] as usize])).length_squared();
+                let (i, j) = [(0, 1), (1, 2), (2, 0)].into_iter().min_by(|x, y| d(x.0, x.1).total_cmp(&d(y.0, y.1))).unwrap();
+                let (ri, rj) = (root(&mut weld, t[i]), root(&mut weld, t[j]));
+                if ri != rj {
+                    weld[rj as usize] = ri;
+                }
+            }
+        }
         let mut keep_tris = Vec::with_capacity(tris_v.len());
         let mut keep_parts = Vec::with_capacity(tri_parts.len());
         let mut keep_glass = Vec::with_capacity(tri_glass.len());
         for i in 0..tris_v.len() {
-            let t = tris_v[i];
-            let a = glam::Vec3::from(verts[t[0] as usize]);
-            let b = glam::Vec3::from(verts[t[1] as usize]);
-            let c = glam::Vec3::from(verts[t[2] as usize]);
-            if (b - a).cross(c - a).length_squared() > 1e-18 {
+            let t = tris_v[i].map(|v| root(&mut weld, v));
+            if area2(&verts, t) > 1e-18 {
                 keep_tris.push(t);
                 keep_parts.push(tri_parts[i]);
                 keep_glass.push(tri_glass[i]);
@@ -394,11 +429,12 @@ pub fn run_game_export(
         tris_v = keep_tris;
         tri_parts = keep_parts;
         tri_glass = keep_glass;
-        if prof { eprintln!("[prof] project={:.3}s", t3.elapsed().as_secs_f64()); }
+        if prof { eprintln!("[prof] project={:.3}s, open edges {}", t3.elapsed().as_secs_f64(), crate::check::open_edges(&verts, &tris_v)); }
 
+        let fid = crate::check::mesh_fidelity(eng, &model, &verts, &tris_v, &tri_parts, cell);
         let t4 = Instant::now();
         let game_mesh = build_game_mesh(&verts, &tris_v, &tri_parts, &tri_glass, split_angle, ltex)?;
-        if prof { eprintln!("[prof] uv+mikkt={:.3}s ({} verts)", t4.elapsed().as_secs_f64(), game_mesh.pos.len()); }
+        if prof { eprintln!("[prof] uv+mikkt={:.3}s ({} verts), open edges {}", t4.elapsed().as_secs_f64(), game_mesh.pos.len(), crate::check::open_edges(&game_mesh.pos, &game_mesh.tris)); }
 
         let t5 = Instant::now();
         let (baked_maps, texel_m) = bake_game_maps(eng, &model, &game_mesh, ltex, cell)?;
@@ -436,7 +472,7 @@ pub fn run_game_export(
 
         let _ = writeln!(
             summary,
-            "GLB: {}\n{} vertices, {} triangles (from {}), {} part(s), {} maps at {} x {}, {:.2} mm/texel, {:.1} MB ({:.2} s){}\nParts: {}",
+            "GLB: {}\n{} vertices, {} triangles (from {}), {} part(s), {} maps at {} x {}, {:.2} mm/texel, {:.1} MB ({:.2} s){}\nParts: {}\nShape error: median {:.3} mm, 99% under {:.3} mm, largest {:.3} mm. Wrong part on {:.2}% of the surface. Facing the wrong way: {:.3}%.",
             out_abs.display(),
             game_mesh.pos.len(),
             game_mesh.tris.len(),
@@ -449,7 +485,12 @@ pub fn run_game_export(
             bytes as f64 / 1e6,
             secs,
             quad_note,
-            breakdown.join(", ")
+            breakdown.join(", "),
+            fid.p50 * 1000.0,
+            fid.p99 * 1000.0,
+            fid.max * 1000.0,
+            fid.wrong_part * 100.0,
+            fid.flipped * 100.0
         );
     }
     Ok((0, summary))

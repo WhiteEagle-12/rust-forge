@@ -460,3 +460,85 @@ pub fn drop_air_pockets(mesh: &mut crate::mesh_types::DenseMesh) -> usize {
     mesh.tri_glass = glass;
     dropped
 }
+
+/// How closely an exported mesh follows the model, measured on the mesh surface.
+pub struct Fidelity {
+    /// Distance from the mesh to the model surface, in metres: median, 99th percentile and largest (by area).
+    pub p50: f64,
+    pub p99: f64,
+    pub max: f64,
+    /// Share of the mesh area whose part is not the model's part at that place.
+    pub wrong_part: f64,
+    /// Share of the mesh area that faces the other way from the model surface.
+    pub flipped: f64,
+}
+
+pub fn mesh_fidelity(
+    eng: &mut GpuEngine,
+    model: &LoadedModel,
+    verts: &[[f32; 3]],
+    tris: &[[u32; 3]],
+    tri_parts: &[i32],
+    cell: f32,
+) -> Fidelity {
+    // Four points inside each triangle, each standing for a quarter of its area.
+    const BARY: [[f32; 3]; 4] = [[1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0], [0.6, 0.2, 0.2], [0.2, 0.6, 0.2], [0.2, 0.2, 0.6]];
+    let mut pts = Vec::with_capacity(tris.len() * 4);
+    let mut weight = Vec::with_capacity(tris.len() * 4);
+    let mut face_n = Vec::with_capacity(tris.len());
+    for t in tris {
+        let [a, b, c] = t.map(|i| Vec3::from(verts[i as usize]));
+        let w = 0.125 * (b - a).cross(c - a).length() as f64;
+        face_n.push((b - a).cross(c - a).normalize_or_zero());
+        for k in BARY {
+            pts.push((a * k[0] + b * k[1] + c * k[2]).to_array());
+            weight.push(w);
+        }
+    }
+    let baked = eng.bake_points(model, &pts, 0.25 * cell, 8.0 * cell, true, false);
+    let mut errs: Vec<(f64, f64)> = Vec::with_capacity(pts.len());
+    let (mut total, mut wrong, mut flipped) = (0.0, 0.0, 0.0);
+    for i in 0..pts.len() {
+        let d = (Vec3::from(baked.pos[i]) - Vec3::from(pts[i])).length() as f64;
+        errs.push((d, weight[i]));
+        total += weight[i];
+        if baked.part[i] != tri_parts[i / 4] {
+            wrong += weight[i];
+        }
+        if face_n[i / 4].dot(Vec3::from(baked.geom_n[i])) < 0.0 {
+            flipped += weight[i];
+        }
+    }
+    errs.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let pct = |q: f64| {
+        let mut acc = 0.0;
+        for &(d, w) in &errs {
+            acc += w;
+            if acc >= q * total {
+                return d;
+            }
+        }
+        errs.last().map_or(0.0, |e| e.0)
+    };
+    Fidelity { p50: pct(0.5), p99: pct(0.99), max: errs.last().map_or(0.0, |e| e.0), wrong_part: wrong / total.max(1e-30), flipped: flipped / total.max(1e-30) }
+}
+
+/// Number of open edges (used by one triangle only), after welding equal positions.
+pub fn open_edges(verts: &[[f32; 3]], tris: &[[u32; 3]]) -> usize {
+    let mut weld = std::collections::HashMap::<[u32; 3], u32>::new();
+    let id: Vec<u32> = verts
+        .iter()
+        .map(|v| {
+            let n = weld.len() as u32;
+            *weld.entry(v.map(f32::to_bits)).or_insert(n)
+        })
+        .collect();
+    let mut edges = std::collections::HashMap::<(u32, u32), u32>::new();
+    for t in tris {
+        for k in 0..3 {
+            let (a, b) = (id[t[k] as usize], id[t[(k + 1) % 3] as usize]);
+            *edges.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+        }
+    }
+    edges.values().filter(|&&c| c == 1).count()
+}

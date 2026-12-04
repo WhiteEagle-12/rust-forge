@@ -966,7 +966,13 @@ pub fn build_game_mesh(
     let s_tris: Vec<[u32; 3]> = corner.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
 
     // ---- Step 2: xatlas UV unwrap ------------------------------------------------------------
-    let flat_pos: Vec<f32> = s_pos.iter().flatten().copied().collect();
+    // xatlas ignores faces with an area under FLT_EPSILON in its own units. Models are in metres,
+    // so scale them to about 100 units across, or every triangle under ~0.5 mm would be dropped.
+    let (lo, hi) = s_pos.iter().fold(([f32::MAX; 3], [f32::MIN; 3]), |(lo, hi), p| {
+        ([lo[0].min(p[0]), lo[1].min(p[1]), lo[2].min(p[2])], [hi[0].max(p[0]), hi[1].max(p[1]), hi[2].max(p[2])])
+    });
+    let k = 100.0 / (hi[0] - lo[0]).max(hi[1] - lo[1]).max(hi[2] - lo[2]).max(1e-9);
+    let flat_pos: Vec<f32> = s_pos.iter().flatten().map(|v| v * k).collect();
     let flat_nrm: Vec<f32> = s_nrm.iter().flatten().copied().collect();
     let flat_idx: Vec<u32> = s_tris.iter().flatten().copied().collect();
     let decl = xatlas_rs_v2::MeshDecl {
@@ -1025,6 +1031,10 @@ pub fn build_game_mesh(
             u_tris.push([c[0], c[1], c[2]]);
             u_label.push(src_label[f]);
         }
+    }
+    if std::env::var("FORGE_PROFILE").is_ok() {
+        let bad_v = u_ok.iter().filter(|&&o| !o).count();
+        eprintln!("[prof] xatlas: {} of {} triangles kept, {} vertices without an atlas, {} charts", u_tris.len(), nt, bad_v, om.chart_array.len());
     }
     drop(meshes);
     drop(atlas);
