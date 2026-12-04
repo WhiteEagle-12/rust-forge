@@ -311,7 +311,7 @@ pub fn extract_sparse_dc(eng: &mut GpuEngine, model: &LoadedModel, res: usize) -
     // Stage 6: Solve 3x3 QEFs in parallel with Rayon!
     let lo_d = DVec3::new(lo.x as f64, lo.y as f64, lo.z as f64);
     let cell_d = cell as f64;
-    let mut verts: Vec<[f32; 3]> = (0..cell_coords.len())
+    let verts: Vec<[f32; 3]> = (0..cell_coords.len())
         .into_par_iter()
         .map(|vid| {
             let es = &cell_edges[vid];
@@ -402,7 +402,6 @@ pub fn extract_sparse_dc(eng: &mut GpuEngine, model: &LoadedModel, res: usize) -
     }
 
     // Stage 8: Tag every triangle with its exact (part, is_glass) on GPU (fast base material only, no finish/bump!)
-    crate::check::drop_air_pockets(&mut verts, &mut tris);
     let centroids: Vec<[f32; 3]> = tris
         .par_iter()
         .map(|t| {

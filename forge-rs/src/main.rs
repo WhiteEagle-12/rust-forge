@@ -30,7 +30,7 @@ enum Cmd {
         #[arg(long, default_value_t = 192)]
         res: usize,
         /// Grid size of the mesh used to count separate pieces (0 = skip the mesh test)
-        #[arg(long, default_value_t = 384)]
+        #[arg(long, default_value_t = 512)]
         mesh_res: usize,
     },
     /// Check the model, render a labelled 9-view sheet, and save the round

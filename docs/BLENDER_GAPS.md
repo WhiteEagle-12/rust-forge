@@ -43,6 +43,7 @@ The game props below found the same fault on several models: the lantern cage, p
 - The tube code now keeps the lowest distance it finds, and steps down the slope where the curve bends away.
 - `forge check` now builds the export mesh (`--mesh-res`, default 384) and counts its loose pieces. It no longer gives false alarms from grid sampling.
 - The export removes small sealed air pockets. These form inside a solid where two shapes almost touch.
+- `sdLathe` treated the profile edge on the axis as surface. This made a hidden sheet inside every lathed solid. The new check found it on the game's perk altar.
 
 Test: six curved 6 mm wires.
 
@@ -50,7 +51,7 @@ Test: six curved 6 mm wires.
 |---|---|---|---|
 | `sdPipe`, before | No problems found | 226 separate pieces | Measured |
 | `sdPipe`, after | No problems found | 1 piece | Measured |
-| Old library, new check | Warns: 85 loose pieces | — | Measured |
+| Old library, new check | Warns: 72 loose pieces | — | Measured |
 
 Previews of the ray gun, fox and helmet are pixel-identical before and after. `forge check` now takes 0.3 to 1.7 s instead of 0.02 to 0.4 s.
 

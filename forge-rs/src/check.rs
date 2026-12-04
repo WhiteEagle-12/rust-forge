@@ -422,30 +422,41 @@ pub fn mesh_pieces(mesh: &crate::mesh_types::DenseMesh) -> Vec<MeshPiece> {
     out
 }
 
-/// Removes small sealed air pockets: pieces with inward normals and under 0.1% of the surface.
+/// Removes small sealed air pockets: pieces with inward normals, no glass, and under 0.1% of the surface.
 /// They form where two shapes almost touch inside a solid. Nobody can see them.
-pub fn drop_air_pockets(verts: &mut Vec<[f32; 3]>, tris: &mut Vec<[u32; 3]>) {
-    let (labels, pieces) = tri_pieces(verts, tris);
+pub fn drop_air_pockets(mesh: &mut crate::mesh_types::DenseMesh) -> usize {
+    let (labels, pieces) = tri_pieces(&mesh.verts, &mesh.tris);
     let total: f64 = pieces.iter().map(|p| p.area).sum();
-    let drop: Vec<bool> = pieces.iter().map(|p| p.volume < 0.0 && p.area < 0.001 * total).collect();
-    if !drop.iter().any(|&d| d) {
-        return;
+    let mut drop: Vec<bool> = pieces.iter().map(|p| p.volume < 0.0 && p.area < 0.001 * total).collect();
+    for (t, &l) in labels.iter().enumerate() {
+        if mesh.tri_glass[t] {
+            drop[l as usize] = false;
+        }
     }
-    let mut remap = vec![u32::MAX; verts.len()];
-    let mut new_verts = Vec::with_capacity(verts.len());
-    let mut new_tris = Vec::with_capacity(tris.len());
-    for (t, &l) in tris.iter().zip(&labels) {
+    let dropped = drop.iter().filter(|&&d| d).count();
+    if dropped == 0 {
+        return 0;
+    }
+    let mut remap = vec![u32::MAX; mesh.verts.len()];
+    let mut verts = Vec::with_capacity(mesh.verts.len());
+    let (mut tris, mut parts, mut glass) = (Vec::new(), Vec::new(), Vec::new());
+    for (t, &l) in labels.iter().enumerate() {
         if drop[l as usize] {
             continue;
         }
-        new_tris.push(t.map(|i| {
+        tris.push(mesh.tris[t].map(|i| {
             if remap[i as usize] == u32::MAX {
-                remap[i as usize] = new_verts.len() as u32;
-                new_verts.push(verts[i as usize]);
+                remap[i as usize] = verts.len() as u32;
+                verts.push(mesh.verts[i as usize]);
             }
             remap[i as usize]
         }));
+        parts.push(mesh.tri_parts[t]);
+        glass.push(mesh.tri_glass[t]);
     }
-    *verts = new_verts;
-    *tris = new_tris;
+    mesh.verts = verts;
+    mesh.tris = tris;
+    mesh.tri_parts = parts;
+    mesh.tri_glass = glass;
+    dropped
 }

@@ -176,6 +176,9 @@ fn handle_inner(eng: &mut GpuEngine, req: Request) -> Result<(i32, String)> {
                     .skip(1)
                     .filter(|p| p.volume > 0.0 || p.area < 0.001 * total)
                     .collect();
+                // The export removes a few small sealed air pockets. Many of them mean a torn shape.
+                let pockets = loose.iter().filter(|p| p.volume < 0.0).count();
+                let loose: Vec<_> = if pockets >= 5 { loose } else { loose.into_iter().filter(|p| p.volume > 0.0).collect() };
                 if !loose.is_empty() {
                     let items: Vec<String> = loose
                         .iter()
@@ -313,7 +316,8 @@ pub fn run_game_export(
     let prof = std::env::var("FORGE_PROFILE").is_ok();
     // 1. Sparse coarse-to-fine GPU Dual Contouring (done ONCE even for multi-LOD!)
     let t1 = Instant::now();
-    let dense = extract_sparse_dc(eng, &model, res)?;
+    let mut dense = extract_sparse_dc(eng, &model, res)?;
+    crate::check::drop_air_pockets(&mut dense);
     let dense_tris = dense.tris.len();
     let cell = dense.cell;
     if prof { eprintln!("[prof] dc={:.3}s ({dense_tris} tris)", t1.elapsed().as_secs_f64()); }

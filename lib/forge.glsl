@@ -240,7 +240,19 @@ float sdLathe(vec3 p, vec2 prof[16], int n) {
     v[c++] = vec2(0.0, prof[0].y);
     for (int i = SDF_LOOP_START; i < 16; i++) { if (i >= n) break; v[c++] = prof[i]; }
     v[c++] = vec2(0.0, prof[n - 1].y);
-    return sdPolygon2(lathe(p), v, c);
+    // Like sdPolygon2, but edges on the axis are not surface: they are inside the solid.
+    vec2 q = lathe(p); float d2 = 1e10; bool inside = false; int j = c - 1;
+    for (int i = SDF_LOOP_START; i < 32; i++) {
+        if (i >= c) break;
+        vec2 a = v[i], b = v[j], e = b - a, w = q - a;
+        if (a.x > 1e-6 || b.x > 1e-6) {
+            vec2 r = w - e * clamp(dot(w, e) / max(dot(e, e), 1e-12), 0.0, 1.0);
+            d2 = min(d2, dot(r, r));
+        }
+        if ((a.y > q.y) != (b.y > q.y) && q.x < a.x + (q.y - a.y) * e.x / e.y) inside = !inside;
+        j = i;
+    }
+    return (inside ? -1.0 : 1.0) * sqrt(d2);
 }
 // ---- smooth curves (quadratic B-splines; exact distance, after Inigo Quilez's sdBezier) ----
 float cross2(vec2 a, vec2 b) { return a.x * b.y - a.y * b.x; }
