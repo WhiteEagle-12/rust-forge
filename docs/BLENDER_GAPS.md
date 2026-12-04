@@ -260,10 +260,12 @@ An agent made 19 static game assets with Forge for a 3D game: wands, a flask and
 | Diving helmet (0.8 m, many brass fittings) | 7.6k | 11.5k | 22.8k |
 | Raygun | 0.7k | 1.7k | 3.8k |
 | Oil lantern | 0.9k | 2.0k | 5.7k |
-| Mine cart | 1.9k | 3.1k | 7.8k |
-| Tesla pylon | 1.5k | 3.4k | 8.2k |
+| Mine cart | 1.9k | 3.1k | 7.7k |
+| Tesla pylon | 1.5k | 3.4k | 8.3k |
 | Chalice | 0.8k | 1.7k | 4.1k |
-| Statue | 1.8k | 1.8k | 4.0k |
+| Statue | 1.2k | 1.8k | 4.1k |
+
+All 21 exports are closed (no open edges). Thin parts such as the lantern cage, the pylon wire and the chalice handles keep their shape at `prop`. The output lists the 99% error of each part, so an agent can see which part needs `@detail`.
 
 Before, the helmet could not go under 15,700 triangles, and at 20,000 it had 10% of its faces turned the wrong way. Now `--tris 20000` gives a 1.7 mm 99% error and 0.4% wrong-way faces.
 

@@ -441,6 +441,7 @@ pub fn run_game_export(
         type Try = (Vec<[f32; 3]>, Vec<[u32; 3]>, Vec<i32>, Vec<bool>, crate::check::Fidelity);
         let mut prev: Option<Try> = None;
         let mut best: Option<Try> = None;
+        let (mut ok_limit, mut bad_limit) = (0.0f64, None::<f64>);
         let (verts, tris_v, tri_parts, tri_glass, fid) = loop {
             let t2 = Instant::now();
             let (verts, mut tris_v, mut tri_parts, mut tri_glass) = if (cap > 0 && dense_tris > cap) || target.is_finite() {
@@ -543,16 +544,25 @@ pub fn run_game_export(
                 if best.as_ref().is_none_or(|b| n < b.1.len()) {
                     best = Some(cur);
                 }
-                if !room || attempt >= 3 {
+                if !room || attempt >= 4 {
                     break best.take().unwrap();
                 }
                 if prof { eprintln!("[prof] {n} tris give 99% error {:.3} mm; loosen", old_p99 * 1e3); }
-                limit *= (0.9 * target / old_p99).min(3.0);
+                ok_limit = limit;
+                limit = match bad_limit {
+                    Some(b) => (limit * b).sqrt(),
+                    None => limit * (0.9 * target / old_p99).min(3.0),
+                };
                 continue;
             }
-            if let Some(b) = best.take() {
-                // A looser try missed: the last mesh that met the target is the answer.
-                break b;
+            if best.is_some() {
+                // A looser try missed: try halfway between, then keep the last mesh that met it.
+                bad_limit = Some(limit);
+                if attempt >= 4 {
+                    break best.take().unwrap();
+                }
+                limit = (ok_limit * limit).sqrt();
+                continue;
             }
             // More triangles that do not lower the error much are waste: the rest of the error is
             // in the dense mesh. Keep the smaller mesh.
@@ -621,7 +631,8 @@ pub fn run_game_export(
             .iter()
             .map(|(pid, cnt)| {
                 let nm = model.part_names.get(pid).map(|s| s.as_str()).unwrap_or("part");
-                format!("{pid}={nm}({cnt})")
+                let e = fid.parts.iter().find(|x| x.0 == *pid).map_or(0.0, |x| x.1);
+                format!("{pid}={nm}({cnt}, {:.2} mm)", e * 1e3)
             })
             .collect();
         let nmaps = 3
@@ -632,7 +643,7 @@ pub fn run_game_export(
 
         let _ = writeln!(
             summary,
-            "GLB: {}\n{} vertices, {} triangles (from {}), {} part(s), {} maps at {} x {}, {:.2} mm/texel, {:.1} MB ({:.2} s){}\nParts: {}\nShape error: median {:.3} mm, 99% under {:.3} mm{}, largest {:.3} mm. Wrong part on {:.2}% of the surface. Facing the wrong way: {:.3}%.{}",
+            "GLB: {}\n{} vertices, {} triangles (from {}), {} part(s), {} maps at {} x {}, {:.2} mm/texel, {:.1} MB ({:.2} s){}\nParts (triangles, 99% shape error): {}\nShape error: median {:.3} mm, 99% under {:.3} mm{}, largest {:.3} mm. Wrong part on {:.2}% of the surface. Facing the wrong way: {:.3}%.{}",
             out_abs.display(),
             game_mesh.pos.len(),
             game_mesh.tris.len(),

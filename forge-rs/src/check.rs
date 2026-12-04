@@ -471,6 +471,8 @@ pub struct Fidelity {
     pub wrong_part: f64,
     /// Share of the mesh area that faces the other way from the model surface.
     pub flipped: f64,
+    /// For each part: part ID, 99th percentile and largest distance in metres.
+    pub parts: Vec<(i32, f64, f64)>,
 }
 
 pub fn mesh_fidelity(
@@ -495,7 +497,28 @@ pub fn mesh_fidelity(
             weight.push(w);
         }
     }
-    let baked = eng.bake_points(model, &pts, 0.25 * cell, 8.0 * cell, true, false);
+    let mut baked = eng.bake_points(model, &pts, 0.25 * cell, 8.0 * cell, true, false);
+    // Inside a thin wall, the nearest surface can be the far side. Search again from outside the
+    // mesh there, as the bake does, and keep the hit that faces the same way as the mesh.
+    let wrong_side: Vec<usize> = (0..pts.len()).filter(|&i| face_n[i / 4].dot(Vec3::from(baked.geom_n[i])) < 0.0).collect();
+    if !wrong_side.is_empty() {
+        let starts: Vec<[f32; 3]> = wrong_side
+            .iter()
+            .map(|&i| {
+                let p = Vec3::from(pts[i]);
+                let moved = (Vec3::from(baked.pos[i]) - p).length();
+                (p + face_n[i / 4] * (2.0 * moved + 0.5 * cell)).to_array()
+            })
+            .collect();
+        let again = eng.bake_points(model, &starts, 0.25 * cell, 8.0 * cell, true, false);
+        for (j, &i) in wrong_side.iter().enumerate() {
+            if face_n[i / 4].dot(Vec3::from(again.geom_n[j])) > 0.0 {
+                baked.pos[i] = again.pos[j];
+                baked.geom_n[i] = again.geom_n[j];
+                baked.part[i] = again.part[j];
+            }
+        }
+    }
     let mut errs: Vec<(f64, f64)> = Vec::with_capacity(pts.len());
     let (mut total, mut wrong, mut flipped) = (0.0, 0.0, 0.0);
     for i in 0..pts.len() {
@@ -509,10 +532,10 @@ pub fn mesh_fidelity(
             flipped += weight[i];
         }
     }
-    errs.sort_by(|x, y| x.0.total_cmp(&y.0));
-    let pct = |q: f64| {
+    let pct = |errs: &[(f64, f64)], q: f64| {
+        let total: f64 = errs.iter().map(|e| e.1).sum();
         let mut acc = 0.0;
-        for &(d, w) in &errs {
+        for &(d, w) in errs {
             acc += w;
             if acc >= q * total {
                 return d;
@@ -520,7 +543,26 @@ pub fn mesh_fidelity(
         }
         errs.last().map_or(0.0, |e| e.0)
     };
-    Fidelity { p50: pct(0.5), p99: pct(0.99), max: errs.last().map_or(0.0, |e| e.0), wrong_part: wrong / total.max(1e-30), flipped: flipped / total.max(1e-30) }
+    let mut ids: Vec<i32> = tri_parts.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    let parts = ids
+        .iter()
+        .map(|&p| {
+            let mut e: Vec<(f64, f64)> = (0..pts.len()).filter(|&i| tri_parts[i / 4] == p).map(|i| errs[i]).collect();
+            e.sort_by(|x, y| x.0.total_cmp(&y.0));
+            (p, pct(&e, 0.99), e.last().map_or(0.0, |x| x.0))
+        })
+        .collect();
+    errs.sort_by(|x, y| x.0.total_cmp(&y.0));
+    Fidelity {
+        p50: pct(&errs, 0.5),
+        p99: pct(&errs, 0.99),
+        max: errs.last().map_or(0.0, |e| e.0),
+        wrong_part: wrong / total.max(1e-30),
+        flipped: flipped / total.max(1e-30),
+        parts,
+    }
 }
 
 /// Number of open edges (used by one triangle only), after welding equal positions.
