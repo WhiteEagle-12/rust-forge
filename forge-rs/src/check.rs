@@ -357,3 +357,42 @@ pub fn run_check(
 
     (rep, Some((tlo, thi)))
 }
+
+/// Connected pieces of an extracted mesh, largest first, as (surface area, area-weighted centre).
+pub fn mesh_pieces(mesh: &crate::mesh_types::DenseMesh) -> Vec<(f64, [f64; 3])> {
+    let n = mesh.verts.len();
+    let mut parent: Vec<u32> = (0..n as u32).collect();
+    fn find(p: &mut [u32], mut x: u32) -> u32 {
+        while p[x as usize] != x {
+            p[x as usize] = p[p[x as usize] as usize];
+            x = p[x as usize];
+        }
+        x
+    }
+    for t in &mesh.tris {
+        let a = find(&mut parent, t[0]);
+        for &v in &t[1..] {
+            let b = find(&mut parent, v);
+            if a != b {
+                parent[b as usize] = a;
+            }
+        }
+    }
+    let mut acc = std::collections::HashMap::<u32, (f64, [f64; 3])>::new();
+    for t in &mesh.tris {
+        let [a, b, c] = t.map(|i| Vec3::from(mesh.verts[i as usize]));
+        let area = 0.5 * (b - a).cross(c - a).length() as f64;
+        let ctr = (a + b + c) / 3.0;
+        let e = acc.entry(find(&mut parent, t[0])).or_insert((0.0, [0.0; 3]));
+        e.0 += area;
+        e.1[0] += area * ctr.x as f64;
+        e.1[1] += area * ctr.y as f64;
+        e.1[2] += area * ctr.z as f64;
+    }
+    let mut out: Vec<(f64, [f64; 3])> = acc
+        .into_values()
+        .map(|(a, s)| (a, if a > 0.0 { [s[0] / a, s[1] / a, s[2] / a] } else { s }))
+        .collect();
+    out.sort_by(|x, y| y.0.total_cmp(&x.0));
+    out
+}

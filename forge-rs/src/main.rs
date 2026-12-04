@@ -29,6 +29,9 @@ enum Cmd {
         model: PathBuf,
         #[arg(long, default_value_t = 192)]
         res: usize,
+        /// Grid size of the mesh used to count separate pieces (0 = skip the mesh test)
+        #[arg(long, default_value_t = 384)]
+        mesh_res: usize,
     },
     /// Check the model, render a labelled 9-view sheet, and save the round
     Preview {
@@ -231,10 +234,11 @@ fn run() -> Result<()> {
 
     let lib_dir = find_lib_dir(cli.lib.as_deref())?;
     let req = match cli.cmd {
-        Cmd::Check { model, res } => Request::Check {
+        Cmd::Check { model, res, mesh_res } => Request::Check {
             model: abs_path(&model)?,
             lib_dir,
             res,
+            mesh_res,
         },
         Cmd::Preview { model, size, samples, close } => Request::Preview {
             model: abs_path(&model)?,

@@ -204,23 +204,32 @@ CurveHit sdBezierSweep(vec3 p,vec3 a,vec3 b,vec3 c,vec3 d,float r0,float r1,int 
 // easeRadius=0: linear taper; =1: a C2 quintic radius transition. radiusStart
 // delays that transition, preserving a uniform opening or lip along a curve.
 CurveHit sdCubicTubeProfile(vec3 p,vec3 a,vec3 b,vec3 c,vec3 d,float r0,float r1,float easeRadius,float radiusStart) {
-    CurveHit h=sdBezierSweep(p,a,b,c,d,r0,r1,8);float t=h.t;
-    for(int i=SDF_LOOP_START;i<6;i++) {
+    // Every candidate t gives an upper bound on the true distance, so keep the lowest one seen.
+    // Plain Newton can climb toward a maximum where the curvature term is negative, which
+    // turned inside points into outside points and tore exported meshes.
+    CurveHit h=sdBezierSweep(p,a,b,c,d,r0,r1,12);float t=h.t;
+    float span=max(1.0-radiusStart,.001);
+    float bestT=t,bestF=1e9;
+    for(int i=SDF_LOOP_START;i<7;i++) {
         float s=1.0-t;vec3 center=cubicBezier(a,b,c,d,t),delta=center-p;
+        float u=saturate((t-radiusStart)/span);
+        float f=length(delta)-mix(r0,r1,mix(t,u*u*u*(u*(6.0*u-15.0)+10.0),easeRadius));
+        if(f<bestF){bestF=f;bestT=t;}
+        if(i==6) break;
         vec3 velocity=3.0*(s*s*(b-a)+2.0*s*t*(c-b)+t*t*(d-c));
         vec3 acceleration=6.0*(s*(c-2.0*b+a)+t*(d-2.0*c+b));
         float len=max(length(delta),1e-5),dv=dot(delta,velocity);
-        float span=max(1.0-radiusStart,.001),u=saturate((t-radiusStart)/span);
         float dr=(r1-r0)*mix(1.0,30.0*u*u*sq(u-1.0)/span,easeRadius);
         float ddr=(r1-r0)*60.0*u*(u-1.0)*(2.0*u-1.0)*easeRadius/(span*span);
         float gradient=dv/len-dr;
         float curvature=(dot(velocity,velocity)+dot(delta,acceleration))/len-dv*dv/(len*len*len)-ddr;
-        t=clamp(t-clamp(gradient/max(curvature,1e-3),-.10,.10),0.0,1.0);
+        // Negative curvature: Newton points uphill, so step down the gradient instead.
+        float step=curvature>1e-3?gradient/curvature:sign(gradient)*0.02;
+        t=clamp(t-clamp(step,-.10,.10),0.0,1.0);
     }
+    t=bestT;
     h.center=cubicBezier(a,b,c,d,t);h.t=t;h.tangent=cubicTangent(a,b,c,d,t);
-    float u=saturate((t-radiusStart)/max(1.0-radiusStart,.001));
-    float radiusT=mix(t,u*u*u*(u*(6.0*u-15.0)+10.0),easeRadius);
-    h.d=length(p-h.center)-mix(r0,r1,radiusT);return h;
+    h.d=bestF;return h;
 }
 CurveHit sdCubicTube(vec3 p,vec3 a,vec3 b,vec3 c,vec3 d,float r0,float r1) {
     return sdCubicTubeProfile(p,a,b,c,d,r0,r1,0.0,0.0);

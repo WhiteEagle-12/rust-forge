@@ -27,6 +27,7 @@ pub enum Request {
         model: PathBuf,
         lib_dir: PathBuf,
         res: usize,
+        mesh_res: usize,
     },
     Preview {
         model: PathBuf,
@@ -158,10 +159,36 @@ fn handle_inner(eng: &mut GpuEngine, req: Request) -> Result<(i32, String)> {
     match req {
         Request::Ping => Ok((0, format!("ok ({})\n", eng.egl.renderer))),
         Request::Shutdown => Ok((0, "shutting down\n".into())),
-        Request::Check { model, lib_dir, res } => {
+        Request::Check { model, lib_dir, res, mesh_res } => {
             let t0 = Instant::now();
-            let mut m = eng.load_model(&model, &lib_dir, false)?;
-            let (rep, _) = run_check(eng, &mut m, res, false);
+            let mut m = eng.load_model(&model, &lib_dir, mesh_res > 0)?;
+            let (mut rep, _) = run_check(eng, &mut m, res, false);
+            // Count pieces on the mesh the export will build. Grid sampling misses shapes whose
+            // distance is wrong between samples, and reports specks the mesh does not have.
+            if mesh_res > 0 && rep.errors.is_empty() {
+                let mesh = extract_sparse_dc(eng, &m, mesh_res)?;
+                let pieces = crate::check::mesh_pieces(&mesh);
+                rep.warnings.retain(|w| !w.contains("separate pieces do not touch"));
+                if pieces.len() > 1 {
+                    let total: f64 = pieces.iter().map(|p| p.0).sum();
+                    let items: Vec<String> = pieces
+                        .iter()
+                        .skip(1)
+                        .take(8)
+                        .map(|(a, c)| format!("({:.3}, {:.3}, {:.3}) {:.2}%", c[0], c[1], c[2], 100.0 * a / total))
+                        .collect();
+                    let tiny = pieces.iter().skip(1).filter(|p| p.0 < 0.001 * total).count();
+                    let mut w = format!(
+                        "The exported mesh has {} separate pieces. Pieces besides the largest, as (centre) share of surface: {}. If a piece should be attached, move it or raise the blend width.",
+                        pieces.len(),
+                        items.join("; ")
+                    );
+                    if tiny >= 5 {
+                        w.push_str(&format!(" {tiny} pieces are very small. Many small pieces along one shape mean its distance is wrong there: test it with `forge probe --point`."));
+                    }
+                    rep.warnings.push(w);
+                }
+            }
             let mut out = String::new();
             use std::fmt::Write as _;
             for e in &rep.errors { let _ = writeln!(out, "[ERROR] {e}"); }
