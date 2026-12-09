@@ -394,9 +394,18 @@ impl Quality {
     /// 99% shape error as a share of the bounding-box diagonal, and the most triangles allowed.
     fn target(self) -> (f64, usize) {
         match self {
-            Quality::Background => (0.006, 20_000),
-            Quality::Prop => (0.0025, 60_000),
-            Quality::Hero => (0.001, 150_000),
+            Quality::Background => (0.0035, 10_000),
+            Quality::Prop => (0.0012, 25_000),
+            Quality::Hero => (0.00055, 45_000),
+        }
+    }
+
+    /// Default sparse dual-contouring grid resolution when `--res` is not explicitly set.
+    pub fn default_res(self) -> usize {
+        match self {
+            Quality::Background => 512,
+            Quality::Prop => 512,
+            Quality::Hero => 640,
         }
     }
 }
@@ -432,12 +441,22 @@ pub fn run_game_export(
 
     let prof = std::env::var("FORGE_PROFILE").is_ok();
     // 1. Sparse coarse-to-fine GPU Dual Contouring (done ONCE even for multi-LOD!)
+    // Automatically boost resolution on skinny/elongated objects (swords, staffs, tables) whose
+    // surface covers very few bricks, while keeping bulky/architectural models at the base resolution.
+    let eff_res = {
+        let span = model.bmax - model.bmin;
+        let max_span = span.x.max(span.y).max(span.z).max(1e-4);
+        let surf_est = 2.0 * (span.x * span.y + span.y * span.z + span.z * span.x).max(1e-6);
+        let aspect_boost = (2.0 * max_span * max_span / surf_est).sqrt().clamp(1.0, 1.35);
+        ((res as f32) * aspect_boost).round().min(896.0) as usize
+    };
     let t1 = Instant::now();
-    let mut dense = extract_sparse_dc(eng, &model, res)?;
+    let mut dense = extract_sparse_dc(eng, &model, eff_res)?;
     crate::check::drop_air_pockets(&mut dense);
     let split = crate::remesh::split_nonmanifold(&mut dense);
+    let border_moved = crate::remesh::smooth_part_borders(eng, &model, &mut dense);
     if prof {
-        eprintln!("[prof] split {split} edges shared by four triangles");
+        eprintln!("[prof] split {split} edges shared by four triangles; faired {border_moved} part-border verts");
     }
     let dense_tris = dense.tris.len();
     let cell = dense.cell;
@@ -461,11 +480,11 @@ pub fn run_game_export(
     }
     let details = parse_details(&fs::read_to_string(&model_abs).unwrap_or_default())?;
     let detail = vertex_detail(&dense, &details);
+    let dense_fid = crate::check::mesh_fidelity(eng, &model, &dense.verts, &dense.tris, &dense.tri_parts, cell);
     if prof {
         eprintln!("[prof] dc={:.3}s ({dense_tris} tris)", t1.elapsed().as_secs_f64());
-        let f = crate::check::mesh_fidelity(eng, &model, &dense.verts, &dense.tris, &dense.tri_parts, cell);
         eprintln!("[prof] dense open edges {}", crate::check::open_edges(&dense.verts, &dense.tris));
-        eprintln!("[prof] dense: median {:.4} mm, p99 {:.4} mm, wrong part {:.3}%, flipped {:.3}%", f.p50 * 1e3, f.p99 * 1e3, f.wrong_part * 100.0, f.flipped * 100.0);
+        eprintln!("[prof] dense: median {:.4} mm, p99 {:.4} mm, wrong part {:.3}%, flipped {:.3}%", dense_fid.p50 * 1e3, dense_fid.p99 * 1e3, dense_fid.wrong_part * 100.0, dense_fid.flipped * 100.0);
     }
 
     let base_out = out_opt
@@ -520,7 +539,9 @@ pub fn run_game_export(
             Some(n) => (f64::INFINITY, n),
             None => {
                 let (share, n) = quality.target();
-                (share * diag, n)
+                // Never demand lower error than the dense mesh itself can achieve (avoids blowing
+                // up to the triangle cap on embossed/bumpy SDFs for zero visual gain).
+                ((share * diag).max(1.25 * dense_fid.p99), n)
             }
         };
         // Patches smaller than this join the part around them: capped at 8 cm so small named
@@ -539,7 +560,7 @@ pub fn run_game_export(
         let mut prev: Option<Try> = None;
         let mut best: Option<Try> = None;
         let (mut ok_limit, mut bad_limit) = (0.0f64, None::<f64>);
-        let (verts, tris_v, tri_parts, tri_glass, fid) = loop {
+        let (mut verts, mut tris_v, tri_parts, tri_glass, mut fid) = loop {
             let t2 = Instant::now();
             let (verts, mut tris_v, mut tri_parts, mut tri_glass) = if (cap > 0 && dense_tris > cap) || target.is_finite() {
                 // Decimate down to the error limit; the cap applies only if that leaves too many.
@@ -635,9 +656,10 @@ pub fn run_game_export(
             let capped = cap > 0 && tris_v.len() * 50 >= cap * 49;
             let cur = (verts, tris_v, tri_parts, tri_glass, fid);
             if cur.4.p99 <= target {
-                // Met: keep the smallest mesh that meets the target, and loosen if there is room.
-                let room = cur.4.p99 < 0.8 * target;
+                // Met: keep the smallest mesh that meets the target, and loosen if there is room,
+                // without over-crushing already-light meshes into coarse ragged faces.
                 let (old_p99, n) = (cur.4.p99, cur.1.len());
+                let room = n > 8_000 && old_p99 < 0.75 * target;
                 if best.as_ref().is_none_or(|b| n < b.1.len()) {
                     best = Some(cur);
                 }
@@ -679,6 +701,34 @@ pub fn run_game_export(
             limit *= (0.9 * target / cur.4.p99).max(0.25);
             prev = Some(cur);
         };
+        let t_pol = Instant::now();
+        let max_chord = if target.is_finite() {
+            (0.06 * target).min(0.20 * cell as f64)
+        } else {
+            (0.20 * cell as f64).min(0.0001 * diag)
+        };
+        let (pol_flips, pol_moved) = crate::remesh::polish_mesh(
+            eng,
+            &model,
+            &mut verts,
+            &mut tris_v,
+            &tri_parts,
+            &tri_glass,
+            cell,
+            max_chord,
+            displace <= 0.0,
+        );
+        if pol_flips > 0 || pol_moved > 0 {
+            fid = crate::check::mesh_fidelity(eng, &model, &verts, &tris_v, &tri_parts, cell);
+        }
+        if prof {
+            eprintln!(
+                "[prof] polish={:.3}s (flips={pol_flips}, moved={pol_moved}) -> p50 {:.3} p99 {:.3} mm",
+                t_pol.elapsed().as_secs_f64(),
+                fid.p50 * 1e3,
+                fid.p99 * 1e3
+            );
+        }
         let tri_area = |v: &[[f32; 3]], t: &[[u32; 3]]| -> f64 {
             t.iter()
                 .map(|t| {

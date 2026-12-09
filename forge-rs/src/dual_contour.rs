@@ -308,10 +308,29 @@ pub fn extract_sparse_dc(eng: &mut GpuEngine, model: &LoadedModel, res: usize) -
         quads.push((q, !cr.lower_inside));
     }
 
-    // Stage 6: Solve 3x3 QEFs in parallel with Rayon!
+    // Stage 6: Solve 3x3 QEFs in parallel with Rayon (and keep compact cell QEFs for ridge-aligned quad splitting)!
+    #[derive(Clone, Copy)]
+    struct CellQef {
+        mass: Vec3,
+        a: [f32; 6], // a00, a01, a02, a11, a12, a22 (normalized by count)
+        b: [f32; 3], // rhs (normalized by count)
+        c: f32,      // sum(nr^2) (normalized by count)
+    }
+    #[inline]
+    fn qef_err(q: &CellQef, p: Vec3) -> f32 {
+        let d = p - q.mass;
+        let (x, y, z) = (d.x, d.y, d.z);
+        let quad = q.a[0] * x * x
+            + q.a[3] * y * y
+            + q.a[5] * z * z
+            + 2.0 * (q.a[1] * x * y + q.a[2] * x * z + q.a[4] * y * z);
+        let lin = 2.0 * (q.b[0] * x + q.b[1] * y + q.b[2] * z);
+        (quad - lin + q.c).max(0.0)
+    }
+
     let lo_d = DVec3::new(lo.x as f64, lo.y as f64, lo.z as f64);
     let cell_d = cell as f64;
-    let verts: Vec<[f32; 3]> = (0..cell_coords.len())
+    let (verts, cell_qefs): (Vec<[f32; 3]>, Vec<CellQef>) = (0..cell_coords.len())
         .into_par_iter()
         .map(|vid| {
             let es = &cell_edges[vid];
@@ -325,12 +344,14 @@ pub fn extract_sparse_dc(eng: &mut GpuEngine, model: &LoadedModel, res: usize) -
 
             let mut a = [[0.0f64; 3]; 3];
             let mut rhs = [0.0f64; 3];
+            let mut c_sum = 0.0f64;
             for &ei in es {
                 let pf = hp[ei as usize];
                 let nf = hn[ei as usize];
                 let p = DVec3::new(pf[0] as f64, pf[1] as f64, pf[2] as f64);
                 let n = DVec3::new(nf[0] as f64, nf[1] as f64, nf[2] as f64);
                 let nr = n.dot(p - mass);
+                c_sum += nr * nr;
                 let nv = [n.x, n.y, n.z];
                 for i in 0..3 {
                     rhs[i] += nv[i] * nr;
@@ -343,11 +364,31 @@ pub fn extract_sparse_dc(eng: &mut GpuEngine, model: &LoadedModel, res: usize) -
             a[2][0] = a[0][2];
             a[2][1] = a[1][2];
 
+            let inv_cnt = (1.0 / cnt.max(1.0)) as f32;
+            let cq = CellQef {
+                mass: Vec3::new(mass.x as f32, mass.y as f32, mass.z as f32),
+                a: [
+                    a[0][0] as f32 * inv_cnt,
+                    a[0][1] as f32 * inv_cnt,
+                    a[0][2] as f32 * inv_cnt,
+                    a[1][1] as f32 * inv_cnt,
+                    a[1][2] as f32 * inv_cnt,
+                    a[2][2] as f32 * inv_cnt,
+                ],
+                b: [
+                    rhs[0] as f32 * inv_cnt,
+                    rhs[1] as f32 * inv_cnt,
+                    rhs[2] as f32 * inv_cnt,
+                ],
+                c: c_sum as f32 * inv_cnt,
+            };
+
             let (w, eig_v) = jacobi_eigh_3x3(a);
             let wmax = w[2];
             let mut winv = [0.0f64; 3];
             for k in 0..3 {
-                if w[k] > 0.08 * wmax && w[k] > 1e-12 {
+                // Tighter singular-value threshold preserves shallow chamfers and bevels (~10 deg+).
+                if w[k] > 0.015 * wmax && w[k] > 1e-12 {
                     winv[k] = 1.0 / w[k];
                 }
             }
@@ -365,14 +406,39 @@ pub fn extract_sparse_dc(eng: &mut GpuEngine, model: &LoadedModel, res: usize) -
 
             let cc = cell_coords[vid];
             let cmin = lo_d + DVec3::new(cc[0] as f64, cc[1] as f64, cc[2] as f64) * cell_d;
-            let lo_c = cmin - DVec3::splat(0.05 * cell_d);
-            let hi_c = cmin + DVec3::splat(1.05 * cell_d);
-            let out = (mass + DVec3::new(x[0], x[1], x[2])).clamp(lo_c, hi_c);
-            [out.x as f32, out.y as f32, out.z as f32]
+            let lo_c = cmin - DVec3::splat(0.08 * cell_d);
+            let hi_c = cmin + DVec3::splat(1.08 * cell_d);
+            // Directional ray-clamp preserves true QEF crease direction instead of distorting onto voxel faces.
+            let m0 = mass.clamp(lo_c, hi_c);
+            let dx = DVec3::new(x[0], x[1], x[2]) + (mass - m0);
+            let mut t_max = 1.0f64;
+            for axis in 0..3 {
+                let d = dx[axis];
+                if d > 1e-12 {
+                    t_max = t_max.min((hi_c[axis] - m0[axis]) / d);
+                } else if d < -1e-12 {
+                    t_max = t_max.min((lo_c[axis] - m0[axis]) / d);
+                }
+            }
+            let out = (m0 + dx * t_max.clamp(0.0, 1.0)).clamp(lo_c, hi_c);
+            ([out.x as f32, out.y as f32, out.z as f32], cq)
         })
-        .collect();
+        .unzip();
 
-    // Stage 7: Split quads along shorter diagonal into clean triangles
+    // Stage 7: Split each quad along the exact QEF-minimum diagonal (follows oblique sharp ridges & grooves
+    // without chopping them into voxel staircases!), breaking planar ties by triangle compactness.
+    let tri_comp = |p0: Vec3, p1: Vec3, p2: Vec3| -> f32 {
+        let e0 = p1 - p0;
+        let e1 = p2 - p0;
+        let e2 = p2 - p1;
+        let a2 = e0.cross(e1).length();
+        let sum_l2 = e0.length_squared() + e1.length_squared() + e2.length_squared();
+        if a2 <= 1e-12 || sum_l2 <= 1e-12 {
+            return -1.0;
+        }
+        (1.7320508 * 2.0 * a2 / sum_l2).clamp(0.0, 1.0)
+    };
+    let qef_tie_eps = (0.015 * cell) * (0.015 * cell);
     let mut tris: Vec<[u32; 3]> = Vec::with_capacity(quads.len() * 2);
     for (mut q, flip) in quads {
         if flip {
@@ -382,9 +448,26 @@ pub fn extract_sparse_dc(eng: &mut GpuEngine, model: &LoadedModel, res: usize) -
         let v1 = Vec3::from(verts[q[1] as usize]);
         let v2 = Vec3::from(verts[q[2] as usize]);
         let v3 = Vec3::from(verts[q[3] as usize]);
-        let d02 = v0.distance_squared(v2);
-        let d13 = v1.distance_squared(v3);
-        let (t1, t2) = if d13 < d02 {
+
+        let ca = tri_comp(v0, v1, v2).min(tri_comp(v0, v2, v3));
+        let cb = tri_comp(v0, v1, v3).min(tri_comp(v1, v2, v3));
+
+        let use_b = if ca < 0.0 && cb >= 0.0 {
+            true
+        } else if cb < 0.0 && ca >= 0.0 {
+            false
+        } else {
+            let ma = 0.5 * (v0 + v2);
+            let mb = 0.5 * (v1 + v3);
+            let ea = qef_err(&cell_qefs[q[0] as usize], ma) + qef_err(&cell_qefs[q[2] as usize], ma);
+            let eb = qef_err(&cell_qefs[q[1] as usize], mb) + qef_err(&cell_qefs[q[3] as usize], mb);
+            if (ea - eb).abs() > qef_tie_eps {
+                eb < ea
+            } else {
+                cb > ca
+            }
+        };
+        let (t1, t2) = if use_b {
             ([q[0], q[1], q[3]], [q[1], q[2], q[3]])
         } else {
             ([q[0], q[1], q[2]], [q[0], q[2], q[3]])

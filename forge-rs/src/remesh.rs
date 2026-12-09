@@ -120,31 +120,120 @@ fn q_eval(q: &Quadric, p: V3) -> f64 {
         + q[9]
 }
 
-/// Position that minimises the quadric, or `None` if the 3x3 system is ill-conditioned
-/// (flat regions and single creases have a rank-deficient system).
-fn q_optimal(q: &Quadric) -> Option<V3> {
-    let (a, b, c, d, e, f) = (q[0], q[1], q[2], q[4], q[5], q[7]);
-    // | a b c |
-    // | b d e |
-    // | c e f |
-    let c00 = d * f - e * e;
-    let c01 = c * e - b * f;
-    let c02 = b * e - c * d;
-    let det = a * c00 + b * c01 + c * c02;
-    let mag = a.abs().max(d.abs()).max(f.abs()).max(b.abs()).max(c.abs()).max(e.abs());
-    if !(det.abs() > 1e-9 * mag * mag * mag) {
+/// Triangle compactness in `[0, 1]` (1 = equilateral, 0 = degenerate sliver).
+#[inline]
+fn tri_compactness(a: V3, b: V3, c: V3) -> f64 {
+    let e0 = sub(b, a);
+    let e1 = sub(c, a);
+    let e2 = sub(c, b);
+    let sum_l2 = dot(e0, e0) + dot(e1, e1) + dot(e2, e2);
+    if sum_l2 <= 1e-30 {
+        return 0.0;
+    }
+    let a2 = len(cross(e0, e1));
+    // 4 * sqrt(3) * area / sum(l^2) = 2 * sqrt(3) * (2 * area) / sum(l^2)
+    (3.464_101_615_137_754_4 * a2 / sum_l2).clamp(0.0, 1.0)
+}
+
+/// Exact 3x3 symmetric eigensolver (cyclic Jacobi) returning `(eigenvalues_asc, eigenvectors_cols)`.
+fn jacobi_eigh_3x3(mut a: [[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
+    let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    for _ in 0..16 {
+        let (mut p, mut q) = (0usize, 1usize);
+        let mut mx = a[0][1].abs();
+        if a[0][2].abs() > mx {
+            mx = a[0][2].abs();
+            p = 0;
+            q = 2;
+        }
+        if a[1][2].abs() > mx {
+            mx = a[1][2].abs();
+            p = 1;
+            q = 2;
+        }
+        if mx < 1e-13 {
+            break;
+        }
+        let app = a[p][p];
+        let aqq = a[q][q];
+        let apq = a[p][q];
+        let tau = (aqq - app) / (2.0 * apq);
+        let t = if tau >= 0.0 {
+            1.0 / (tau + (1.0 + tau * tau).sqrt())
+        } else {
+            -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+        };
+        let c = 1.0 / (1.0 + t * t).sqrt();
+        let s = t * c;
+        a[p][p] = app - t * apq;
+        a[q][q] = aqq + t * apq;
+        a[p][q] = 0.0;
+        a[q][p] = 0.0;
+        let r = 3 - p - q;
+        let arp = a[r][p];
+        let arq = a[r][q];
+        a[r][p] = c * arp - s * arq;
+        a[p][r] = a[r][p];
+        a[r][q] = s * arp + c * arq;
+        a[q][r] = a[r][q];
+        for k in 0..3 {
+            let vkp = v[k][p];
+            let vkq = v[k][q];
+            v[k][p] = c * vkp - s * vkq;
+            v[k][q] = s * vkp + c * vkq;
+        }
+    }
+    let w = [a[0][0], a[1][1], a[2][2]];
+    let mut order = [0usize, 1, 2];
+    if w[order[0]] > w[order[1]] { order.swap(0, 1); }
+    if w[order[1]] > w[order[2]] { order.swap(1, 2); }
+    if w[order[0]] > w[order[1]] { order.swap(0, 1); }
+    let w_sorted = [w[order[0]], w[order[1]], w[order[2]]];
+    let mut v_sorted = [[0.0; 3]; 3];
+    for r in 0..3 {
+        for c in 0..3 {
+            v_sorted[r][c] = v[r][order[c]];
+        }
+    }
+    (w_sorted, v_sorted)
+}
+
+/// Rank-revealing QEF minimiser anchored at `anchor` (handles rank-3 corners, rank-2 straight
+/// crease intersection lines, and rank-1 flat planes cleanly).
+fn q_optimal_anchored(q: &Quadric, anchor: V3) -> Option<V3> {
+    let a = [
+        [q[0], q[1], q[2]],
+        [q[1], q[4], q[5]],
+        [q[2], q[5], q[7]],
+    ];
+    let (w, eig_v) = jacobi_eigh_3x3(a);
+    let wmax = w[2];
+    if !(wmax > 1e-14 && wmax.is_finite()) {
         return None;
     }
-    let c11 = a * f - c * c;
-    let c12 = b * c - a * e;
-    let c22 = a * d - b * b;
-    let r = [-q[3], -q[6], -q[8]];
-    let inv = 1.0 / det;
-    let p = [
-        (c00 * r[0] + c01 * r[1] + c02 * r[2]) * inv,
-        (c01 * r[0] + c11 * r[1] + c12 * r[2]) * inv,
-        (c02 * r[0] + c12 * r[1] + c22 * r[2]) * inv,
+    // Gradient at anchor: g = A * anchor + [q3, q6, q8]
+    let g = [
+        a[0][0] * anchor[0] + a[0][1] * anchor[1] + a[0][2] * anchor[2] + q[3],
+        a[1][0] * anchor[0] + a[1][1] * anchor[1] + a[1][2] * anchor[2] + q[6],
+        a[2][0] * anchor[0] + a[2][1] * anchor[1] + a[2][2] * anchor[2] + q[8],
     ];
+    let mut winv = [0.0f64; 3];
+    for k in 0..3 {
+        if w[k] > 1e-4 * wmax && w[k] > 1e-14 {
+            winv[k] = 1.0 / w[k];
+        }
+    }
+    let mut vt_g = [0.0f64; 3];
+    for k in 0..3 {
+        vt_g[k] = eig_v[0][k] * g[0] + eig_v[1][k] * g[1] + eig_v[2][k] * g[2];
+    }
+    let mut p = anchor;
+    for i in 0..3 {
+        let dx = -(eig_v[i][0] * winv[0] * vt_g[0]
+            + eig_v[i][1] * winv[1] * vt_g[1]
+            + eig_v[i][2] * winv[2] * vt_g[2]);
+        p[i] += dx;
+    }
     p.iter().all(|v| v.is_finite()).then_some(p)
 }
 
@@ -153,19 +242,18 @@ fn q_optimal(q: &Quadric) -> Option<V3> {
 // ---------------------------------------------------------------------------------------------
 
 /// Weight of the planes that hold glass and open borders in place.
-const BOUNDARY_WEIGHT: f64 = 100.0;
-/// Weight of the planes along part borders. Parts are separate nodes, so a border may move a
-/// little, but it keeps its line.
-const PART_BORDER_WEIGHT: f64 = 4.0;
-/// Weight of the planes that keep sharp creases crisp.
+const BOUNDARY_WEIGHT: f64 = 120.0;
+/// Weight of the planes along part borders so material seams stay straight and smooth.
+const PART_BORDER_WEIGHT: f64 = 16.0;
+/// Gentle crease reinforcement: rank-revealing `q_optimal_anchored` already solves sharp plane
+/// intersection lines cleanly, while a light weight prevents bevel erosion without freezing voxel staircases.
 const CREASE_WEIGHT: f64 = 4.0;
-/// Dihedral angle above which an edge is a sharp crease.
+/// Dihedral angle above which an edge receives crease reinforcement.
 const CREASE_ANGLE_DEG: f64 = 35.0;
 /// A collapse is rejected when a triangle normal turns further than this (cosine).
-const MIN_NORMAL_DOT: f64 = 0.25;
+const MIN_NORMAL_DOT: f64 = 0.30;
 /// A collapse is rejected when a triangle turns further than this from its first normal (cosine).
-/// Many small turns that each pass `MIN_NORMAL_DOT` cannot add up to a flip.
-const MIN_ORIG_DOT: f64 = 0.5;
+const MIN_ORIG_DOT: f64 = 0.65;
 
 /// Vertex flags.
 const F_BOUNDARY: u8 = 1;
@@ -216,10 +304,13 @@ impl Decimator {
     }
 
     /// Sort key: the full cost (with border and crease planes) as a distance in metres, raised
-    /// by `@detail`.
+    /// by `@detail`, with a Lindstrom-Turk/CGAL short-edge tie-breaker so flat regions collapse
+    /// short edges first into regular, balanced triangles instead of chaotic spiderweb fans.
     fn order(&self, a: u32, b: u32, cost: f64) -> f64 {
         let (ai, bi) = (a as usize, b as usize);
-        (cost / (self.wsum[ai] + self.wsum[bi]).max(1e-30)).sqrt() * self.detail[ai].max(self.detail[bi]) as f64
+        let geom = (cost / (self.wsum[ai] + self.wsum[bi]).max(1e-30)).sqrt();
+        let edge_len = len(sub(self.pos[ai], self.pos[bi]));
+        (geom + 1e-6 * edge_len) * self.detail[ai].max(self.detail[bi]) as f64
     }
 
     fn adj(&self, v: u32) -> &[u32] {
@@ -242,7 +333,8 @@ impl Decimator {
         if fb & F_PINNED != 0 || (fb & F_BOUNDARY != 0 && fa & F_BOUNDARY == 0) {
             return fixed(b, a, pb);
         }
-        // Free placement: optimal point if well-posed and near the edge, else best of a, b, midpoint.
+        // Free placement: rank-revealing QEF optimum anchored at midpoint solves corners, straight creases,
+        // and flat planes cleanly; fall back to best of a, b, midpoint if outside edge pad.
         let mid = scale(add(pa, pb), 0.5);
         let mut best = (q_eval(&q, pa), pa);
         for p in [pb, mid] {
@@ -251,11 +343,11 @@ impl Decimator {
                 best = (c, p);
             }
         }
-        if let Some(p) = q_optimal(&q) {
-            let pad = 0.25 * len(sub(pa, pb)) + 1e-12;
+        if let Some(p) = q_optimal_anchored(&q, mid) {
+            let pad = 0.35 * len(sub(pa, pb)) + 1e-12;
             let inside = (0..3).all(|k| p[k] >= pa[k].min(pb[k]) - pad && p[k] <= pa[k].max(pb[k]) + pad);
             let c = q_eval(&q, p);
-            if inside && c < best.0 {
+            if inside && c <= best.0 + 1e-15 {
                 best = (c, p);
             }
         }
@@ -372,7 +464,9 @@ impl Decimator {
             }
         }
 
-        // Geometry: no flipped or collapsed triangles.
+        // Geometry: no flipped, collapsed, or needle-sliver triangles.
+        let mut old_min_c = 1.0f64;
+        let mut new_min_c = 1.0f64;
         for &t in &tris {
             let tri = self.tris[t as usize];
             let old = [self.pos[tri[0] as usize], self.pos[tri[1] as usize], self.pos[tri[2] as usize]];
@@ -388,7 +482,7 @@ impl Decimator {
                 .max(dot(sub(new[2], new[1]), sub(new[2], new[1])))
                 .max(dot(sub(new[0], new[2]), sub(new[0], new[2])));
             let l1 = len(n1);
-            if !(l1 > 1e-7 * e2) {
+            if !(l1 > 1e-6 * e2) {
                 return fail(self, tris);
             }
             let l0 = len(n0);
@@ -399,6 +493,12 @@ impl Decimator {
             if no != [0.0; 3] && dot(no, n1) < MIN_ORIG_DOT * l1 {
                 return fail(self, tris);
             }
+            old_min_c = old_min_c.min(tri_compactness(old[0], old[1], old[2]));
+            new_min_c = new_min_c.min(tri_compactness(new[0], new[1], new[2]));
+        }
+        // Reject collapses that turn regular triangles into ugly needle slivers.
+        if new_min_c < 0.06 && new_min_c < old_min_c * 0.85 {
+            return fail(self, tris);
         }
 
         // Apply.
@@ -988,6 +1088,671 @@ fn decimate_impl(
         out_g.push(mesh.tri_glass[t]);
     }
     (out_v, out_t, out_p, out_g)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Dense part-boundary staircase fairing & post-decimation topology polish
+// ---------------------------------------------------------------------------------------------
+
+/// Cleans 1-triangle sawtooth teeth along dense `(part, glass)` borders, then fairs the border
+/// chains with shrinkage-free Taubin 1D smoothing + 1-ring relaxation and GPU projection onto
+/// exact `map(p) = 0`. Runs before QEM decimation so material borders become crisp lines/curves.
+pub fn smooth_part_borders(
+    eng: &mut crate::gpu::GpuEngine,
+    model: &crate::gpu::LoadedModel,
+    mesh: &mut DenseMesh,
+) -> usize {
+    let nv = mesh.verts.len();
+    let nt = mesh.tris.len();
+    if nv == 0 || nt == 0 {
+        return 0;
+    }
+
+    // Collect undirected edges -> incident triangles.
+    let mut ek: Vec<(u64, u32)> = mesh
+        .tris
+        .par_iter()
+        .enumerate()
+        .flat_map_iter(|(t, tri)| {
+            (0..3).map(move |k| {
+                let (i, j) = (tri[k], tri[(k + 1) % 3]);
+                (((i.min(j) as u64) << 32) | i.max(j) as u64, t as u32)
+            })
+        })
+        .collect();
+    ek.par_sort_unstable_by_key(|e| e.0);
+
+    // Step 1: 2 passes of majority relabeling for single-triangle sawtooth teeth on smooth surfaces.
+    let mut tri_nbs: Vec<[u32; 3]> = vec![[u32::MAX; 3]; nt];
+    let mut tri_nb_cnt = vec![0u8; nt];
+    {
+        let mut i = 0usize;
+        while i < ek.len() {
+            let mut j = i + 1;
+            while j < ek.len() && ek[j].0 == ek[i].0 {
+                j += 1;
+            }
+            if j - i == 2 {
+                let (t0, t1) = (ek[i].1, ek[i + 1].1);
+                for (u, v) in [(t0 as usize, t1), (t1 as usize, t0)] {
+                    let c = tri_nb_cnt[u] as usize;
+                    if c < 3 {
+                        tri_nbs[u][c] = v;
+                        tri_nb_cnt[u] += 1;
+                    }
+                }
+            }
+            i = j;
+        }
+    }
+    let fnrm: Vec<V3> = mesh
+        .tris
+        .par_iter()
+        .map(|t| {
+            let [a, b, c] = t.map(|idx| to64(mesh.verts[idx as usize]));
+            unit(cross(sub(b, a), sub(c, a)))
+        })
+        .collect();
+    let smooth_tooth_cos = 0.85f64;
+    for _ in 0..2 {
+        let cur_parts = mesh.tri_parts.clone();
+        let mut changed = 0usize;
+        for t in 0..nt {
+            if mesh.tri_glass[t] || tri_nb_cnt[t] < 2 {
+                continue;
+            }
+            let p_self = cur_parts[t];
+            let n_self = fnrm[t];
+            if len(n_self) == 0.0 {
+                continue;
+            }
+            let mut other_p = [0i32; 3];
+            let mut other_cnt = 0usize;
+            for k in 0..tri_nb_cnt[t] as usize {
+                let nb = tri_nbs[t][k] as usize;
+                if mesh.tri_glass[nb] {
+                    continue;
+                }
+                if cur_parts[nb] != p_self && dot(n_self, fnrm[nb]) >= smooth_tooth_cos {
+                    other_p[other_cnt] = cur_parts[nb];
+                    other_cnt += 1;
+                }
+            }
+            if other_cnt >= 2 {
+                let cand = if other_p[0] == other_p[1] {
+                    Some(other_p[0])
+                } else if other_cnt == 3 && (other_p[0] == other_p[2] || other_p[1] == other_p[2]) {
+                    Some(other_p[2])
+                } else {
+                    None
+                };
+                if let Some(p_new) = cand {
+                    mesh.tri_parts[t] = p_new;
+                    changed += 1;
+                }
+            }
+        }
+        if changed == 0 {
+            break;
+        }
+    }
+
+    // Step 2: Find vertices belonging to `(part, glass)` border chains (exact degree 2 on border).
+    let mut bdeg = vec![0u8; nv];
+    let mut bnb = vec![[u32::MAX; 2]; nv];
+    let mut i = 0usize;
+    while i < ek.len() {
+        let mut j = i + 1;
+        while j < ek.len() && ek[j].0 == ek[i].0 {
+            j += 1;
+        }
+        let is_border = if j - i == 2 {
+            let (t0, t1) = (ek[i].1 as usize, ek[i + 1].1 as usize);
+            mesh.tri_parts[t0] != mesh.tri_parts[t1] || mesh.tri_glass[t0] != mesh.tri_glass[t1]
+        } else {
+            false
+        };
+        if is_border {
+            let a = (ek[i].0 >> 32) as usize;
+            let b = (ek[i].0 & 0xffff_ffff) as usize;
+            for (u, v) in [(a, b as u32), (b, a as u32)] {
+                if (bdeg[u] as usize) < 2 {
+                    bnb[u][bdeg[u] as usize] = v;
+                }
+                bdeg[u] = bdeg[u].saturating_add(1);
+            }
+        }
+        i = j;
+    }
+
+    // Walk up to 2 hops along each side of degree-2 border vertices to detect genuine macro corners
+    // while allowing curved small features (pegs, rivets, fillets) to fair smoothly.
+    let walk_n = |start: u32, first: u32, steps: usize| -> u32 {
+        let mut prev = start;
+        let mut cur = first;
+        for _ in 1..steps {
+            if bdeg[cur as usize] != 2 {
+                break;
+            }
+            let nb = bnb[cur as usize];
+            let next = if nb[0] == prev { nb[1] } else { nb[0] };
+            if next == u32::MAX || next == start {
+                break;
+            }
+            prev = cur;
+            cur = next;
+        }
+        cur
+    };
+
+    let corner_cos = 55.0f64.to_radians().cos();
+    let mut movable: Vec<u32> = Vec::new();
+    let mut is_border_mov = vec![false; nv];
+    for v in 0..nv {
+        if bdeg[v] != 2 {
+            continue;
+        }
+        let n0 = walk_n(v as u32, bnb[v][0], 2);
+        let n1 = walk_n(v as u32, bnb[v][1], 2);
+        let p = to64(mesh.verts[v]);
+        let d0 = unit(sub(p, to64(mesh.verts[n0 as usize])));
+        let d1 = unit(sub(to64(mesh.verts[n1 as usize]), p));
+        if len(d0) > 0.0 && len(d1) > 0.0 && dot(d0, d1) >= corner_cos {
+            movable.push(v as u32);
+            is_border_mov[v] = true;
+        }
+    }
+    if movable.is_empty() {
+        return 0;
+    }
+
+    // 4 passes of shrinkage-free Taubin 1D fairing along border chains.
+    let mut pos64: Vec<V3> = mesh.verts.iter().map(|&p| to64(p)).collect();
+    let mut tmp = vec![[0.0f64; 3]; movable.len()];
+    for _ in 0..4 {
+        for &w in &[0.45f64, -0.46f64] {
+            for (idx, &v) in movable.iter().enumerate() {
+                let nb = bnb[v as usize];
+                let avg = scale(add(pos64[nb[0] as usize], pos64[nb[1] as usize]), 0.5);
+                let p = pos64[v as usize];
+                tmp[idx] = add(p, scale(sub(avg, p), w));
+            }
+            for (idx, &v) in movable.iter().enumerate() {
+                pos64[v as usize] = tmp[idx];
+            }
+        }
+    }
+
+    // Also gently relax immediate non-border 1-ring neighbors of moved border vertices so dense
+    // triangles adjacent to a straightened border never pinch and trip the flip guard.
+    let mut ring_flag = vec![false; nv];
+    for tri in &mesh.tris {
+        if is_border_mov[tri[0] as usize] || is_border_mov[tri[1] as usize] || is_border_mov[tri[2] as usize] {
+            for &v in tri {
+                if bdeg[v as usize] == 0 {
+                    ring_flag[v as usize] = true;
+                }
+            }
+        }
+    }
+    let mut all_mov: Vec<u32> = movable.clone();
+    let mut ring_verts: Vec<u32> = Vec::new();
+    for v in 0..nv {
+        if ring_flag[v] {
+            ring_verts.push(v as u32);
+            all_mov.push(v as u32);
+        }
+    }
+
+    // Build incident triangle lookup only for moved + 1-ring vertices.
+    let mut mov_slot = vec![u32::MAX; nv];
+    for (idx, &v) in all_mov.iter().enumerate() {
+        mov_slot[v as usize] = idx as u32;
+    }
+    let mut vtris: Vec<Vec<u32>> = vec![Vec::new(); all_mov.len()];
+    for (t, tri) in mesh.tris.iter().enumerate() {
+        for &v in tri {
+            let slot = mov_slot[v as usize];
+            if slot != u32::MAX {
+                vtris[slot as usize].push(t as u32);
+            }
+        }
+    }
+
+    // Gentle 1-pass tangent relaxation on smooth 1-ring neighbors using updated border positions.
+    let ring_flat_cos = 14.0f64.to_radians().cos();
+    for &v in &ring_verts {
+        let slot = mov_slot[v as usize] as usize;
+        let mut n_acc = [0.0; 3];
+        for &t in &vtris[slot] {
+            n_acc = add(n_acc, fnrm[t as usize]);
+        }
+        let n = unit(n_acc);
+        if len(n) == 0.0 || vtris[slot].iter().any(|&t| dot(fnrm[t as usize], n) < ring_flat_cos) {
+            continue;
+        }
+        let mut sum = [0.0; 3];
+        let mut cnt = 0.0;
+        for &t in &vtris[slot] {
+            for &u in &mesh.tris[t as usize] {
+                if u != v {
+                    sum = add(sum, pos64[u as usize]);
+                    cnt += 1.0;
+                }
+            }
+        }
+        if cnt > 0.0 {
+            let p = pos64[v as usize];
+            let disp = sub(scale(sum, 1.0 / cnt), p);
+            let tang = sub(disp, scale(n, dot(disp, n)));
+            pos64[v as usize] = add(p, scale(tang, 0.35));
+        }
+    }
+
+    // Project smoothed border + 1-ring vertices back onto exact map(p) = 0 in one GPU batch.
+    let cand_f32: Vec<[f32; 3]> = all_mov
+        .iter()
+        .map(|&v| {
+            let p = pos64[v as usize];
+            [p[0] as f32, p[1] as f32, p[2] as f32]
+        })
+        .collect();
+    let (proj, _) = eng.project_points(model, &cand_f32, 0.05 * mesh.cell, 0.70 * mesh.cell, true);
+
+    let max_step = (1.35 * mesh.cell) as f64;
+    let mut moved = 0usize;
+    for (idx, &v) in all_mov.iter().enumerate() {
+        let old_p = to64(mesh.verts[v as usize]);
+        let new_p = to64(proj[idx]);
+        if !new_p.iter().all(|x| x.is_finite()) || len(sub(new_p, old_p)) > max_step {
+            continue;
+        }
+        let mut ok = true;
+        for &t in &vtris[idx] {
+            let tri = mesh.tris[t as usize];
+            let p0 = [to64(mesh.verts[tri[0] as usize]), to64(mesh.verts[tri[1] as usize]), to64(mesh.verts[tri[2] as usize])];
+            let mut p1 = p0;
+            for k in 0..3 {
+                if tri[k] == v {
+                    p1[k] = new_p;
+                }
+            }
+            let n0 = cross(sub(p0[1], p0[0]), sub(p0[2], p0[0]));
+            let n1 = cross(sub(p1[1], p1[0]), sub(p1[2], p1[0]));
+            let l0 = len(n0);
+            let l1 = len(n1);
+            if l1 <= 1e-12 || (l0 > 0.0 && (l1 < 0.25 * l0 || dot(n0, n1) < 0.60 * l0 * l1)) {
+                ok = false;
+                break;
+            }
+            let c0 = tri_compactness(p0[0], p0[1], p0[2]);
+            let c1 = tri_compactness(p1[0], p1[1], p1[2]);
+            if c1 < 0.08 && c1 < c0 * 0.70 {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            mesh.verts[v as usize] = proj[idx];
+            moved += 1;
+        }
+    }
+    moved
+}
+
+/// Quality & sliver-rescue edge flipping strictly on nearly planar regions (never dents curves or bevels).
+fn flip_edges_quality(
+    verts: &[[f32; 3]],
+    tris: &mut [[u32; 3]],
+    tri_parts: &[i32],
+    tri_glass: &[bool],
+    max_chord: f64,
+    sweeps: usize,
+) -> usize {
+    use std::collections::HashSet;
+    let nt = tris.len();
+    if nt < 2 {
+        return 0;
+    }
+    let pos: Vec<V3> = verts.iter().map(|&p| to64(p)).collect();
+    let cos_flat = 4.0f64.to_radians().cos();
+    let cos_sliver = 10.0f64.to_radians().cos();
+    let mut total_flips = 0usize;
+
+    for _ in 0..sweeps {
+        let mut emap: HashMap<u64, Vec<(u32, u8)>> = HashMap::with_capacity(nt * 3 / 2);
+        let mut edge_set: HashSet<u64> = HashSet::with_capacity(nt * 3 / 2);
+        for (t, tri) in tris.iter().enumerate() {
+            for k in 0..3 {
+                let (a, b) = (tri[k], tri[(k + 1) % 3]);
+                let key = ((a.min(b) as u64) << 32) | (a.max(b) as u64);
+                edge_set.insert(key);
+                emap.entry(key).or_default().push((t as u32, k as u8));
+            }
+        }
+
+        let mut touched = vec![false; nt];
+        let mut flipped = 0usize;
+        for (key, inc) in &emap {
+            if inc.len() != 2 {
+                continue;
+            }
+            let (t0, k0) = inc[0];
+            let (t1, k1) = inc[1];
+            let (i0, i1) = (t0 as usize, t1 as usize);
+            if touched[i0] || touched[i1] {
+                continue;
+            }
+            if tri_parts[i0] != tri_parts[i1] || tri_glass[i0] != tri_glass[i1] {
+                continue;
+            }
+            let a0 = tris[i0];
+            let a1 = tris[i1];
+            let (p, q, c) = (a0[k0 as usize], a0[(k0 as usize + 1) % 3], a0[(k0 as usize + 2) % 3]);
+            if a1[k1 as usize] != q || a1[(k1 as usize + 1) % 3] != p {
+                continue;
+            }
+            let d = a1[(k1 as usize + 2) % 3];
+            if c == d || c == p || c == q || d == p || d == q {
+                continue;
+            }
+            let new_key = ((c.min(d) as u64) << 32) | (c.max(d) as u64);
+            if edge_set.contains(&new_key) {
+                continue;
+            }
+
+            let (pp, pq, pc, pd) = (pos[p as usize], pos[q as usize], pos[c as usize], pos[d as usize]);
+            let n0_raw = cross(sub(pq, pp), sub(pc, pp));
+            let n1_raw = cross(sub(pp, pq), sub(pd, pq));
+            let (l0, l1) = (len(n0_raw), len(n1_raw));
+            let c_old = tri_compactness(pp, pq, pc).min(tri_compactness(pq, pp, pd));
+            let sliver_rescue = c_old < 0.05;
+
+            let n_ref = if l0 > 1e-12 && l1 > 1e-12 {
+                let n0 = scale(n0_raw, 1.0 / l0);
+                let n1 = scale(n1_raw, 1.0 / l1);
+                let min_dot = if sliver_rescue { cos_sliver } else { cos_flat };
+                if dot(n0, n1) < min_dot {
+                    continue;
+                }
+                unit(add(n0, n1))
+            } else if sliver_rescue && (l0 > 1e-12 || l1 > 1e-12) {
+                if l0 >= l1 { scale(n0_raw, 1.0 / l0) } else { scale(n1_raw, 1.0 / l1) }
+            } else {
+                continue;
+            };
+            if len(n_ref) == 0.0 {
+                continue;
+            }
+
+            let mid_old = scale(add(pp, pq), 0.5);
+            let mid_new = scale(add(pc, pd), 0.5);
+            if dot(sub(mid_new, mid_old), n_ref).abs() > max_chord {
+                continue;
+            }
+
+            let nn0_raw = cross(sub(pp, pc), sub(pd, pc));
+            let nn1_raw = cross(sub(pq, pd), sub(pc, pd));
+            let (nl0, nl1) = (len(nn0_raw), len(nn1_raw));
+            if nl0 <= 1e-12 || nl1 <= 1e-12 {
+                continue;
+            }
+            let nn0 = scale(nn0_raw, 1.0 / nl0);
+            let nn1 = scale(nn1_raw, 1.0 / nl1);
+            let req_dot = if sliver_rescue { 0.96 } else { 0.995 };
+            if dot(nn0, n_ref) < req_dot || dot(nn1, n_ref) < req_dot {
+                continue;
+            }
+
+            let c_new = tri_compactness(pc, pp, pd).min(tri_compactness(pd, pq, pc));
+            if c_new <= c_old + 0.03 {
+                continue;
+            }
+
+            tris[i0] = [c, p, d];
+            tris[i1] = [d, q, c];
+            touched[i0] = true;
+            touched[i1] = true;
+            edge_set.remove(key);
+            edge_set.insert(new_key);
+            flipped += 1;
+        }
+        total_flips += flipped;
+        if flipped == 0 {
+            break;
+        }
+    }
+    total_flips
+}
+
+/// Post-decimation topology polish (strictly error-preserving):
+/// 1. Planar quality & sliver-rescue edge flips (never dents curved faces or bevels).
+/// 2. Uniform tangent-plane relaxation ONLY on flat interior vertices (`<= 6 deg` normal spread)
+///    and flat smooth part borders; pure normal projection onto exact `map(p) = 0` on curved smooth
+///    interiors (zero tangential drift off curvature ridges!); micro-straightening on straight sharp creases.
+/// 3. Final planar quality edge flips.
+pub fn polish_mesh(
+    eng: &mut crate::gpu::GpuEngine,
+    model: &crate::gpu::LoadedModel,
+    verts: &mut Vec<[f32; 3]>,
+    tris: &mut Vec<[u32; 3]>,
+    tri_parts: &[i32],
+    tri_glass: &[bool],
+    cell: f32,
+    max_chord: f64,
+    project_to_sdf: bool,
+) -> (usize, usize) {
+    let nv = verts.len();
+    let nt = tris.len();
+    if nv == 0 || nt == 0 {
+        return (0, 0);
+    }
+
+    let mut flips = flip_edges_quality(verts, tris, tri_parts, tri_glass, max_chord, 4);
+    let mut moved_total = 0usize;
+
+    let crease_cos = 22.0f64.to_radians().cos();
+    let flat_ring_cos = 2.5f64.to_radians().cos();
+    let border_flat_cos = 4.0f64.to_radians().cos();
+    let corner_cos = 30.0f64.to_radians().cos();
+    let straight_cos = 5.0f64.to_radians().cos();
+    let max_step = (0.50 * cell) as f64;
+
+    for _pass in 0..2 {
+        let pos64: Vec<V3> = verts.iter().map(|&p| to64(p)).collect();
+        let fnrm: Vec<V3> = tris
+            .iter()
+            .map(|t| unit(cross(sub(pos64[t[1] as usize], pos64[t[0] as usize]), sub(pos64[t[2] as usize], pos64[t[0] as usize]))))
+            .collect();
+
+        let mut vtris: Vec<Vec<u32>> = vec![Vec::new(); nv];
+        let mut ek: Vec<(u64, u32)> = Vec::with_capacity(nt * 3);
+        for (t, tri) in tris.iter().enumerate() {
+            for k in 0..3 {
+                vtris[tri[k] as usize].push(t as u32);
+                let (a, b) = (tri[k], tri[(k + 1) % 3]);
+                ek.push((((a.min(b) as u64) << 32) | (a.max(b) as u64), t as u32));
+            }
+        }
+        ek.par_sort_unstable_by_key(|e| e.0);
+
+        let mut fdeg = vec![0u8; nv];
+        let mut fnb = vec![[u32::MAX; 2]; nv];
+        let mut sharp_v = vec![false; nv];
+        let mut pinned = vec![false; nv];
+        let mut i = 0usize;
+        while i < ek.len() {
+            let mut j = i + 1;
+            while j < ek.len() && ek[j].0 == ek[i].0 {
+                j += 1;
+            }
+            let a = (ek[i].0 >> 32) as usize;
+            let b = (ek[i].0 & 0xffff_ffff) as usize;
+            let (is_feature, is_sharp) = match j - i {
+                1 => (true, true),
+                2 => {
+                    let (t0, t1) = (ek[i].1 as usize, ek[i + 1].1 as usize);
+                    let border = tri_parts[t0] != tri_parts[t1] || tri_glass[t0] != tri_glass[t1];
+                    let crease = dot(fnrm[t0], fnrm[t1]) < crease_cos;
+                    (border || crease, crease)
+                }
+                _ => {
+                    pinned[a] = true;
+                    pinned[b] = true;
+                    (true, true)
+                }
+            };
+            if is_feature {
+                if is_sharp {
+                    sharp_v[a] = true;
+                    sharp_v[b] = true;
+                }
+                for (u, v) in [(a, b as u32), (b, a as u32)] {
+                    if (fdeg[u] as usize) < 2 {
+                        fnb[u][fdeg[u] as usize] = v;
+                    }
+                    fdeg[u] = fdeg[u].saturating_add(1);
+                }
+            }
+            i = j;
+        }
+
+        let mut proj_v: Vec<u32> = Vec::new();
+        let mut proj_p: Vec<[f32; 3]> = Vec::new();
+        let mut direct_v: Vec<(u32, [f32; 3])> = Vec::new();
+        let mut strict_dot: Vec<f64> = Vec::new();
+
+        for v in 0..nv {
+            if pinned[v] || vtris[v].is_empty() {
+                continue;
+            }
+            let p = pos64[v];
+            let mut n_acc = [0.0; 3];
+            for &t in &vtris[v] {
+                n_acc = add(n_acc, fnrm[t as usize]);
+            }
+            let n_avg = unit(n_acc);
+            if len(n_avg) == 0.0 {
+                continue;
+            }
+            let min_ndot = vtris[v]
+                .iter()
+                .map(|&t| dot(fnrm[t as usize], n_avg))
+                .fold(1.0f64, f64::min);
+
+            if fdeg[v] == 2 {
+                let u = fnb[v][0] as usize;
+                let w = fnb[v][1] as usize;
+                let d0 = unit(sub(p, pos64[u]));
+                let d1 = unit(sub(pos64[w], p));
+                if len(d0) == 0.0 || len(d1) == 0.0 {
+                    continue;
+                }
+                if sharp_v[v] {
+                    // Straight sharp crease: gently snap micro-jitter onto the exact line u..w.
+                    if dot(d0, d1) >= straight_cos {
+                        let t_dir = unit(sub(pos64[w], pos64[u]));
+                        let rel = sub(p, pos64[u]);
+                        let on_line = add(pos64[u], scale(t_dir, dot(rel, t_dir)));
+                        let lat = len(sub(on_line, p));
+                        if lat > 1e-6 && lat <= (0.25 * cell) as f64 {
+                            let np = add(p, scale(sub(on_line, p), 0.45));
+                            direct_v.push((v as u32, [np[0] as f32, np[1] as f32, np[2] as f32]));
+                        }
+                    }
+                } else if min_ndot >= border_flat_cos && dot(d0, d1) >= corner_cos {
+                    // Smooth part border lying on a flat region: gentle 1D fairing.
+                    let mid = scale(add(pos64[u], pos64[w]), 0.5);
+                    let np = add(p, scale(sub(mid, p), 0.28));
+                    if project_to_sdf {
+                        proj_v.push(v as u32);
+                        proj_p.push([np[0] as f32, np[1] as f32, np[2] as f32]);
+                        strict_dot.push(0.96);
+                    } else {
+                        direct_v.push((v as u32, [np[0] as f32, np[1] as f32, np[2] as f32]));
+                    }
+                }
+            } else if fdeg[v] == 0 {
+                if min_ndot >= flat_ring_cos {
+                    // Locally flat interior: uniform neighbor midpoint in tangent plane (zero shape error!).
+                    let mut sum = [0.0; 3];
+                    let mut cnt = 0.0;
+                    for &t in &vtris[v] {
+                        for &u in &tris[t as usize] {
+                            if u as usize != v {
+                                sum = add(sum, pos64[u as usize]);
+                                cnt += 1.0;
+                            }
+                        }
+                    }
+                    if cnt > 0.0 {
+                        let disp = sub(scale(sum, 1.0 / cnt), p);
+                        let tang = sub(disp, scale(n_avg, dot(disp, n_avg)));
+                        let np = add(p, scale(tang, 0.25));
+                        // Stay strictly inside the flat tangent plane so curved domes never lose
+                        // QEM's optimal half-sagitta surface offset.
+                        direct_v.push((v as u32, [np[0] as f32, np[1] as f32, np[2] as f32]));
+                    }
+                }
+            }
+        }
+        if proj_v.is_empty() && direct_v.is_empty() {
+            break;
+        }
+
+        let mut candidates: Vec<(u32, [f32; 3], f64)> = direct_v
+            .into_iter()
+            .map(|(v, p)| (v, p, 0.96))
+            .collect();
+        if !proj_v.is_empty() {
+            let (proj, _) = eng.project_points(model, &proj_p, 0.03 * cell, 0.35 * cell, true);
+            for (idx, &v) in proj_v.iter().enumerate() {
+                candidates.push((v, proj[idx], strict_dot[idx]));
+            }
+        }
+
+        let mut accepted = 0usize;
+        for (v, cand, min_dot) in candidates {
+            let old_p = to64(verts[v as usize]);
+            let new_p = to64(cand);
+            if !new_p.iter().all(|x| x.is_finite()) || len(sub(new_p, old_p)) > max_step {
+                continue;
+            }
+            let mut ok = true;
+            for &t in &vtris[v as usize] {
+                let tri = tris[t as usize];
+                let p0 = [to64(verts[tri[0] as usize]), to64(verts[tri[1] as usize]), to64(verts[tri[2] as usize])];
+                let mut p1 = p0;
+                for k in 0..3 {
+                    if tri[k] == v {
+                        p1[k] = new_p;
+                    }
+                }
+                let n0 = cross(sub(p0[1], p0[0]), sub(p0[2], p0[0]));
+                let n1 = cross(sub(p1[1], p1[0]), sub(p1[2], p1[0]));
+                let l0 = len(n0);
+                let l1 = len(n1);
+                if l1 <= 1e-12 || (l0 > 0.0 && dot(n0, n1) < min_dot * l0 * l1) {
+                    ok = false;
+                    break;
+                }
+                let c0 = tri_compactness(p0[0], p0[1], p0[2]);
+                let c1 = tri_compactness(p1[0], p1[1], p1[2]);
+                if c1 < 0.04 && c1 < c0 * 0.95 {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                verts[v as usize] = cand;
+                accepted += 1;
+            }
+        }
+        moved_total += accepted;
+        flips += flip_edges_quality(verts, tris, tri_parts, tri_glass, max_chord, 2);
+    }
+
+    (flips, moved_total)
 }
 
 // ---------------------------------------------------------------------------------------------

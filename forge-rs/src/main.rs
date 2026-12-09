@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 #[derive(Parser)]
-#[command(name = "forge", version = "2.0.0", about = "Write a 3D model as one GLSL file, then preview, check and export it on the GPU.")]
+#[command(name = "forge", version, about = "Write a 3D model as one GLSL file, then preview, check and export it on the GPU.")]
 struct Cli {
     /// Disable persistent GPU daemon and run in-process
     #[arg(long, global = true)]
@@ -108,9 +108,9 @@ enum Cmd {
         /// Baked PBR texture resolution (2048 or 4096)
         #[arg(long, default_value_t = 2048)]
         tex: u32,
-        /// Sparse dual-contouring source grid resolution
-        #[arg(long, default_value_t = 512)]
-        res: usize,
+        /// Sparse dual-contouring source grid resolution (default: 640 for hero, 512 otherwise)
+        #[arg(long)]
+        res: Option<usize>,
         /// Also save PNG texture maps next to the GLB
         #[arg(long)]
         maps: bool,
@@ -155,8 +155,8 @@ enum Cmd {
         quality: Quality,
         #[arg(long, default_value_t = 2048)]
         tex: u32,
-        #[arg(long, default_value_t = 512)]
-        res: usize,
+        #[arg(long)]
+        res: Option<usize>,
         /// Use quad-dominant pairing (.obj) when importing into Blender
         #[arg(long)]
         quads: bool,
@@ -207,8 +207,8 @@ enum Cmd {
         quality: Quality,
         #[arg(long, default_value_t = 4096)]
         tex: u32,
-        #[arg(long, default_value_t = 512)]
-        res: usize,
+        #[arg(long)]
+        res: Option<usize>,
         #[arg(long)]
         maps: bool,
         /// Largest shape error in mm, in place of --quality. Forge uses as few triangles as this allows, up to --tris
@@ -371,7 +371,7 @@ fn run() -> Result<()> {
             tris,
             quality,
             tex,
-            res,
+            res: res.unwrap_or_else(|| quality.default_res()),
             maps,
             split_angle,
             lods,
@@ -390,7 +390,7 @@ fn run() -> Result<()> {
             tris,
             quality,
             tex,
-            res,
+            res: res.unwrap_or_else(|| quality.default_res()),
             maps,
             split_angle: 40.0,
             lods: Vec::new(),
@@ -409,7 +409,7 @@ fn run() -> Result<()> {
             tris,
             quality,
             tex,
-            res,
+            res: res.unwrap_or_else(|| quality.default_res()),
             quads,
             quadriflow,
             decals: parse_decals(&decal)?,
