@@ -227,6 +227,109 @@ enum Cmd {
         #[arg(long)]
         alpha_glass: bool,
     },
+    /// Render multi-angle solid clay views + float32 depth maps + AI painting grid (from .glsl, .glb, .obj, or .blend)
+    ProjectCapture {
+        /// Input model (.glsl runs `forge game` first; .glb/.gltf/.obj/.blend runs Blender capture directly)
+        input: PathBuf,
+        /// Output rig directory (writes rig.json, grid_solid.png, grid_labeled.png, views/)
+        #[arg(short, long)]
+        out_dir: PathBuf,
+        /// Camera rig preset: 5side, 6side, 4side, iso8, or scene
+        #[arg(long, default_value = "5side")]
+        rig: String,
+        /// Per-view solid reference resolution (square pixels)
+        #[arg(long, default_value_t = 1024)]
+        view_res: u32,
+        /// Per-view float32 depth map resolution for Soft-PCF self-occlusion
+        #[arg(long, default_value_t = 2048)]
+        depth_res: u32,
+        /// Framing margin around the silhouette
+        #[arg(long, default_value_t = 0.08)]
+        margin: f32,
+        /// UV preparation mode: preserve, shared, or per-object
+        #[arg(long, default_value = "preserve")]
+        uv_mode: String,
+        /// Limit to meshes inside this Blender collection
+        #[arg(long)]
+        collection: Option<String>,
+        /// Limit to this parent object and mesh descendants
+        #[arg(long)]
+        root: Option<String>,
+        /// Comma-separated mesh object names
+        #[arg(long)]
+        objects: Option<String>,
+        /// Mesh quality when input is .glsl
+        #[arg(long, value_enum, default_value_t = Quality::Prop)]
+        quality: Quality,
+        /// Exact triangle budget when input is .glsl
+        #[arg(long)]
+        tris: Option<usize>,
+        /// UV atlas layout when input is .glsl
+        #[arg(long, value_enum, default_value_t = AtlasMode::Single)]
+        atlas: AtlasMode,
+    },
+    /// Project painted multi-angle AI maps (Color, Normal, Roughness, Metallic, Height, Emission) into 4K/8K PBR GLB/Blend
+    ProjectBake {
+        /// Rig directory created by `forge project-capture`
+        rig_dir: PathBuf,
+        /// Painted albedo grid PNG or directory of per-view PNGs
+        #[arg(long)]
+        albedo: PathBuf,
+        /// Painted camera-space normal grid PNG or directory
+        #[arg(long)]
+        normal: Option<PathBuf>,
+        /// Painted roughness grid PNG or directory
+        #[arg(long)]
+        roughness: Option<PathBuf>,
+        /// Painted metallic grid PNG or directory
+        #[arg(long)]
+        metallic: Option<PathBuf>,
+        /// Painted height/depth grid PNG or directory
+        #[arg(long)]
+        height: Option<PathBuf>,
+        /// Painted emission grid PNG or directory
+        #[arg(long)]
+        emission: Option<PathBuf>,
+        /// Compositing mode: cosine (studio blend) or sequential (Porter-Duff UNDER, zero ghosting)
+        #[arg(long, default_value = "cosine")]
+        mode: String,
+        /// Optional comma-separated view priority order for sequential mode
+        #[arg(long)]
+        view_order: Option<String>,
+        /// Cosine falloff exponent (cosine mode)
+        #[arg(long, default_value_t = 5.0)]
+        sharpness: f32,
+        /// Output UV texture resolution (e.g. 2048, 4096)
+        #[arg(long, default_value_t = 2048)]
+        tex: u32,
+        /// Supersampling: 2 (2x2 Rotated-Grid SSAA) or 1 (fast)
+        #[arg(long, default_value_t = 2)]
+        ssaa: u32,
+        /// Normal conversion mode: detail (zero-macro-tilt) or direct
+        #[arg(long, default_value = "detail")]
+        normal_mode: String,
+        /// Optional physical roughness remap LO,HI (e.g. 0.25,0.85)
+        #[arg(long)]
+        rough_range: Option<String>,
+        /// Tile alignment: auto or none
+        #[arg(long, default_value = "auto")]
+        align: String,
+        /// Atlas mode: auto, shared, or per-object
+        #[arg(long, default_value = "auto")]
+        atlas: String,
+        /// Output directory for baked PBR PNG maps
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        /// Output textured .glb path
+        #[arg(long)]
+        out_glb: Option<PathBuf>,
+        /// Output wired .blend path
+        #[arg(long)]
+        out_blend: Option<PathBuf>,
+        /// Optional 4-view studio verification PNG
+        #[arg(long)]
+        preview: Option<PathBuf>,
+    },
     /// Run the persistent GPU daemon in the foreground (normally auto-started)
     Daemon,
     /// Stop the running GPU daemon
@@ -294,6 +397,48 @@ fn main() {
     }
 }
 
+fn find_multiproj_script(lib_dir: &Path) -> Result<PathBuf> {
+    let script = lib_dir
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("tools")
+        .join("multiproj.py");
+    if !script.exists() {
+        anyhow::bail!("Missing MultiProj script at {}", script.display());
+    }
+    Ok(script)
+}
+
+fn run_blender_multiproj(script: &Path, args: &[String]) -> Result<()> {
+    let blender = std::env::var("FORGE_BLENDER").unwrap_or_else(|_| "blender".into());
+    let status = process::Command::new(&blender)
+        .args(["--background", "--factory-startup", "--python"])
+        .arg(script)
+        .arg("--")
+        .args(args)
+        .status()
+        .with_context(|| format!("Failed to launch {blender} for MultiProj"))?;
+    if !status.success() {
+        anyhow::bail!("MultiProj Blender command failed with exit status {status}");
+    }
+    Ok(())
+}
+
+fn dispatch_request(cli_no_daemon: bool, forced_gpu: Option<usize>, req: Request) -> Result<forge::daemon::Response> {
+    if cli_no_daemon || std::env::var("FORGE_NO_DAEMON").is_ok() {
+        let mut eng = GpuEngine::new(forced_gpu).context("Failed to initialize GPU engine")?;
+        Ok(execute_request(&mut eng, req))
+    } else {
+        match send_to_daemon(forced_gpu, &req, true) {
+            Ok(r) => Ok(r),
+            Err(_) => {
+                let mut eng = GpuEngine::new(forced_gpu)?;
+                Ok(execute_request(&mut eng, req))
+            }
+        }
+    }
+}
+
 fn run() -> Result<()> {
     let cli = Cli::parse();
     let forced_gpu = forced_gpu_from_env();
@@ -317,6 +462,226 @@ fn run() -> Result<()> {
     }
 
     let lib_dir = find_lib_dir(cli.lib.as_deref())?;
+    match cli.cmd {
+        Cmd::ProjectCapture {
+            input,
+            out_dir,
+            rig,
+            view_res,
+            depth_res,
+            margin,
+            uv_mode,
+            collection,
+            root,
+            objects,
+            quality,
+            tris,
+            atlas,
+        } => {
+            let input_abs = abs_path(&input)?;
+            let out_abs = abs_path(&out_dir)?;
+            std::fs::create_dir_all(&out_abs)?;
+            let mesh_input = if input_abs.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("glsl")) {
+                let glb = out_abs.join("forge_source.glb");
+                let req = Request::Game {
+                    model: input_abs,
+                    lib_dir: lib_dir.clone(),
+                    out: Some(glb.clone()),
+                    tris,
+                    quality,
+                    tex: 512,
+                    res: quality.default_res(),
+                    maps: false,
+                    split_angle: 40.0,
+                    lods: Vec::new(),
+                    quads: false,
+                    decals: Vec::new(),
+                    max_error: 0.0,
+                    atlas,
+                    displace: 0.0,
+                    bake_ao: 0.0,
+                    alpha_glass: false,
+                };
+                let resp = dispatch_request(cli.no_daemon, forced_gpu, req)?;
+                print!("{}", resp.stdout);
+                if resp.exit_code != 0 {
+                    process::exit(resp.exit_code);
+                }
+                glb
+            } else {
+                input_abs
+            };
+            let script = find_multiproj_script(&lib_dir)?;
+            let mut bargs = vec![
+                "capture".into(),
+                "--in".into(),
+                mesh_input.display().to_string(),
+                "--out-dir".into(),
+                out_abs.display().to_string(),
+                "--rig".into(),
+                rig,
+                "--view-res".into(),
+                view_res.to_string(),
+                "--depth-res".into(),
+                depth_res.to_string(),
+                "--margin".into(),
+                margin.to_string(),
+                "--uv-mode".into(),
+                uv_mode,
+            ];
+            if let Some(c) = collection {
+                bargs.extend(["--collection".into(), c]);
+            }
+            if let Some(r) = root {
+                bargs.extend(["--root".into(), r]);
+            }
+            if let Some(o) = objects {
+                bargs.extend(["--objects".into(), o]);
+            }
+            return run_blender_multiproj(&script, &bargs);
+        }
+        Cmd::ProjectBake {
+            rig_dir,
+            albedo,
+            normal,
+            roughness,
+            metallic,
+            height,
+            emission,
+            mode,
+            view_order,
+            sharpness,
+            tex,
+            ssaa,
+            normal_mode,
+            rough_range,
+            align,
+            atlas,
+            out_dir,
+            out_glb,
+            out_blend,
+            preview,
+        } => {
+            let rig_abs = abs_path(&rig_dir)?;
+            let parsed_rough = if let Some(ref rr) = rough_range {
+                let (lo, hi) = rr
+                    .split_once(',')
+                    .ok_or_else(|| anyhow::anyhow!("Invalid --rough-range `{rr}` (expected LO,HI)"))?;
+                Some((lo.trim().parse::<f32>()?, hi.trim().parse::<f32>()?))
+            } else {
+                None
+            };
+
+            // Use the native parallel Rust baker by default whenever mesh_cache.bin is present.
+            if rig_abs.join("mesh_cache.bin").exists() {
+                let cfg = forge::multiproj::BakeConfig {
+                    rig_dir: rig_abs.clone(),
+                    albedo: abs_path(&albedo)?,
+                    normal: normal.as_deref().map(abs_path).transpose()?,
+                    roughness: roughness.as_deref().map(abs_path).transpose()?,
+                    metallic: metallic.as_deref().map(abs_path).transpose()?,
+                    height: height.as_deref().map(abs_path).transpose()?,
+                    emission: emission.as_deref().map(abs_path).transpose()?,
+                    mode,
+                    view_order,
+                    sharpness,
+                    tex: tex as usize,
+                    ssaa: ssaa as usize,
+                    pcf_radius: 1.5,
+                    depth_bias: 0.004,
+                    normal_mode,
+                    normal_detail_sigma: 14.0,
+                    rough_range: parsed_rough,
+                    align,
+                    atlas,
+                    dilate: 16,
+                    out_dir: out_dir.as_deref().map(abs_path).transpose()?,
+                };
+                let manifest = forge::multiproj::run_bake(&cfg)?;
+                if out_glb.is_some() || out_blend.is_some() || preview.is_some() {
+                    let script = find_multiproj_script(&lib_dir)?;
+                    let mut pargs = vec![
+                        "pack".into(),
+                        "--rig-dir".into(),
+                        rig_abs.display().to_string(),
+                        "--manifest".into(),
+                        manifest.display().to_string(),
+                    ];
+                    if let Some(p) = out_glb {
+                        pargs.extend(["--out-glb".into(), abs_path(&p)?.display().to_string()]);
+                    }
+                    if let Some(p) = out_blend {
+                        pargs.extend(["--out-blend".into(), abs_path(&p)?.display().to_string()]);
+                    }
+                    if let Some(p) = preview {
+                        pargs.extend(["--preview".into(), abs_path(&p)?.display().to_string()]);
+                    }
+                    run_blender_multiproj(&script, &pargs)?;
+                }
+                return Ok(());
+            }
+
+            // Fallback to Python baker for legacy rig directories without mesh_cache.bin.
+            let script = find_multiproj_script(&lib_dir)?;
+            let mut bargs = vec![
+                "bake".into(),
+                "--rig-dir".into(),
+                rig_abs.display().to_string(),
+                "--albedo".into(),
+                abs_path(&albedo)?.display().to_string(),
+                "--mode".into(),
+                mode,
+                "--sharpness".into(),
+                sharpness.to_string(),
+                "--tex".into(),
+                tex.to_string(),
+                "--ssaa".into(),
+                ssaa.to_string(),
+                "--normal-mode".into(),
+                normal_mode,
+                "--align".into(),
+                align,
+                "--atlas".into(),
+                atlas,
+            ];
+            if let Some(p) = normal {
+                bargs.extend(["--normal".into(), abs_path(&p)?.display().to_string()]);
+            }
+            if let Some(p) = roughness {
+                bargs.extend(["--roughness".into(), abs_path(&p)?.display().to_string()]);
+            }
+            if let Some(p) = metallic {
+                bargs.extend(["--metallic".into(), abs_path(&p)?.display().to_string()]);
+            }
+            if let Some(p) = height {
+                bargs.extend(["--height".into(), abs_path(&p)?.display().to_string()]);
+            }
+            if let Some(p) = emission {
+                bargs.extend(["--emission".into(), abs_path(&p)?.display().to_string()]);
+            }
+            if let Some(vo) = view_order {
+                bargs.extend(["--view-order".into(), vo]);
+            }
+            if let Some((lo, hi)) = parsed_rough {
+                bargs.extend(["--rough-range".into(), lo.to_string(), hi.to_string()]);
+            }
+            if let Some(p) = out_dir {
+                bargs.extend(["--out-dir".into(), abs_path(&p)?.display().to_string()]);
+            }
+            if let Some(p) = out_glb {
+                bargs.extend(["--out-glb".into(), abs_path(&p)?.display().to_string()]);
+            }
+            if let Some(p) = out_blend {
+                bargs.extend(["--out-blend".into(), abs_path(&p)?.display().to_string()]);
+            }
+            if let Some(p) = preview {
+                bargs.extend(["--preview".into(), abs_path(&p)?.display().to_string()]);
+            }
+            return run_blender_multiproj(&script, &bargs);
+        }
+        _ => {}
+    }
+
     let req = match cli.cmd {
         Cmd::Check { model, res, mesh_res } => Request::Check {
             model: abs_path(&model)?,
@@ -426,22 +791,10 @@ fn run() -> Result<()> {
             rays: ray,
             points: point,
         },
-        Cmd::Daemon | Cmd::Stop | Cmd::Status => unreachable!(),
+        Cmd::Daemon | Cmd::Stop | Cmd::Status | Cmd::ProjectCapture { .. } | Cmd::ProjectBake { .. } => unreachable!(),
     };
 
-    let resp = if cli.no_daemon || std::env::var("FORGE_NO_DAEMON").is_ok() {
-        let mut eng = GpuEngine::new(forced_gpu).context("Failed to initialize GPU engine")?;
-        execute_request(&mut eng, req)
-    } else {
-        match send_to_daemon(forced_gpu, &req, true) {
-            Ok(r) => r,
-            Err(_) => {
-                // Fallback to direct in-process execution if daemon fails
-                let mut eng = GpuEngine::new(forced_gpu)?;
-                execute_request(&mut eng, req)
-            }
-        }
-    };
+    let resp = dispatch_request(cli.no_daemon, forced_gpu, req)?;
 
     print!("{}", resp.stdout);
     process::exit(resp.exit_code);

@@ -8,6 +8,7 @@ pub mod gpu;
 #[cfg(windows)]
 pub mod wgl;
 pub mod mesh_types;
+pub mod multiproj;
 pub mod preview;
 pub mod remesh;
 pub mod shaders;
